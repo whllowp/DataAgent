@@ -16,6 +16,7 @@ import com.dataagent.service.ApiKeyService;
 import com.dataagent.service.AuditExportService;
 import com.dataagent.service.BenchmarkService;
 import com.dataagent.service.DataExportService;
+import com.dataagent.service.DecisionService;
 import com.dataagent.service.DolphinSchedulerClient;
 import com.dataagent.service.EtlService;
 import com.dataagent.service.FieldMappingParser;
@@ -49,6 +50,7 @@ import com.dataagent.web.ApiException;
 import com.dataagent.web.dto.ApiKeyDtos;
 import com.dataagent.web.dto.AuditDtos;
 import com.dataagent.web.dto.BenchmarkDtos;
+import com.dataagent.web.dto.DecisionDtos;
 import com.dataagent.web.dto.DolphinSchedulerDtos;
 import com.dataagent.web.dto.EtlDtos;
 import com.dataagent.web.dto.ExportDtos;
@@ -182,6 +184,8 @@ class DataAgentIntegrationTest {
     private QueryConcurrencyLimiter limiter;
     @Autowired
     private DataExportService dataExports;
+    @Autowired
+    private DecisionService decision;
     @Autowired
     private KnowledgeAccumulationService knowledgeAccumulation;
     @Autowired
@@ -957,5 +961,32 @@ class DataAgentIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.operations").isArray())
                 .andExpect(jsonPath("$.rounds").value(3));
+    }
+
+    @Test
+    void decidesWithLocalProviderAndReportsStatus() throws Exception {
+        DecisionDtos.DecisionResult result = decision.decide(new DecisionDtos.DecisionRequest(
+                java.util.Map.of("text", "加微信领红包 转账"),
+                java.util.Map.of("spam", new DecisionDtos.Question("choice", "是否垃圾广告",
+                        java.util.Map.of("spam", "加微信 转账 中奖", "pass", "正常订单"))),
+                "local", null));
+        assertEquals("local", result.provider());
+        assertNotNull(result.answers().get("spam"));
+        assertEquals("spam", result.answers().get("spam").choice());
+
+        mockMvc.perform(post("/api/decision")
+                        .header("X-API-Key", "test-token")
+                        .contentType("application/json")
+                        .content("{\"state\":{\"text\":\"加微信领红包\"},\"provider\":\"local\","
+                                + "\"questions\":{\"spam\":{\"type\":\"choice\",\"criteria\":"
+                                + "{\"spam\":\"加微信 转账\",\"pass\":\"正常\"}}}}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.provider").value("local"))
+                .andExpect(jsonPath("$.answers.spam.choice").value("spam"));
+
+        mockMvc.perform(get("/api/decision/status").header("X-API-Key", "test-token"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.provider").value("local"))
+                .andExpect(jsonPath("$.enabled").value(false));
     }
 }
