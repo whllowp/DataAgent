@@ -1,0 +1,13 @@
+{
+	"name": "@local/dataagent-pi",
+	"version": "1.0.0",
+	"private": true,
+	"type": "module",
+	"keywords": ["pi-package", "dataagent", "sql", "nl2sql", "mcp"],
+	"pi": {
+		"extensions": ["./extensions/index.ts"]
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-coding-agent": "*"
+	}
+}
