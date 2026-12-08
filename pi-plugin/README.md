@@ -75,7 +75,7 @@ RCA 规则与 DSH 一致，按优先级：`CLOUD_UNREACHABLE` → `CLOUD_LATENCY
 ## 验证
 
 ```bash
-# 1) MCP server 自身：stdio 握手 + 71 tools
+# 1) MCP server 端到端：stdio 握手 + 71 tools + tools/call 实查（数据源/执行 SQL/10 轮优化）
 node verify-mcp.mjs
 
 # 2) 插件全链路（不需要 LLM）：用 pi 自带 jiti 加载真实扩展，34 项断言
