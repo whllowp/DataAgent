@@ -1,9 +1,13 @@
 {
 	"name": "@local/dataagent-pi",
-	"version": "1.0.0",
+	"version": "1.1.0",
 	"private": true,
 	"type": "module",
 	"keywords": ["pi-package", "dataagent", "sql", "nl2sql", "mcp"],
+	"scripts": {
+		"verify": "node verify-pi.mjs",
+		"verify:mcp": "node verify-mcp.mjs"
+	},
 	"pi": {
 		"extensions": ["./extensions/index.ts"]
 	},
