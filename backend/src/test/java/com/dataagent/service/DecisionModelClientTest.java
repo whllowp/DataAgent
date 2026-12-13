@@ -40,8 +40,9 @@ class DecisionModelClientTest {
             String requestBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             JsonNode payload = objectMapper.readTree(requestBody);
             assertTrue(payload.path("state").path("text").asText().contains("加微信"));
-            assertEquals("decision-model-preview", payload.path("model").asText());
+            assertEquals("decision-model", payload.path("model").asText());
             assertEquals("choice", payload.path("questions").path("spam").path("type").asText());
+            assertTrue(payload.path("image").path("url").asText().contains("dog_and_girl"));
             String responseBody = "{\"answers\":{\"spam\":{\"choice\":\"spam\","
                     + "\"probabilities\":{\"spam\":0.9,\"pass\":0.1},\"confidence\":0.93}}}";
             byte[] bytes = responseBody.getBytes(StandardCharsets.UTF_8);
@@ -61,10 +62,31 @@ class DecisionModelClientTest {
                     "spam", new DecisionDtos.Question("choice", "是否垃圾广告",
                             Map.of("spam", "广告", "pass", "正常")));
             Map<String, DecisionDtos.Answer> answers = client.decide(
-                    Map.of("text", "加微信领红包"), questions, null);
+                    Map.of("text", "加微信领红包"), questions, null,
+                    Map.of("url", "https://example.com/dog_and_girl.jpeg"), null);
             assertEquals("spam", answers.get("spam").choice());
         } finally {
             server.stop(0);
         }
+    }
+
+    @Test
+    void parsesNoulScoreAndLegendFields() throws Exception {
+        String body = "{\"answers\":{"
+                + "\"sentiment\":{\"type\":\"score\",\"score\":0.67,"
+                + "\"legend\":{\"0\":\"差\",\"1\":\"中\",\"2\":\"好\"},\"confidence\":0.9},"
+                + "\"toxic\":{\"type\":\"noul\",\"noul\":0.23,\"confidence\":0.88}}}";
+        JsonNode response = objectMapper.readTree(body);
+        var client = new DecisionModelClient(new DataAgentProperties(), objectMapper);
+        Map<String, DecisionDtos.Answer> answers = client.parseAnswers(response);
+
+        DecisionDtos.Answer score = answers.get("sentiment");
+        assertEquals("score", score.type());
+        assertEquals(0.67, score.score());
+        assertEquals("中", score.legend().get("1"));
+
+        DecisionDtos.Answer noul = answers.get("toxic");
+        assertEquals("noul", noul.type());
+        assertEquals(0.23, noul.probability());
     }
 }

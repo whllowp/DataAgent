@@ -1158,14 +1158,16 @@ const tools = [
   },
   {
     name: 'dataagent_decision',
-    description: '调用决策模型对内容做结构化判定：本地规则或云端通义 token-plan 决策模型（decision-model-preview）。支持 choice（选项）、score（打分）、noul（概率）三种问题类型，可混合并行评估。返回每题的选项、概率分布与置信度。',
+    description: '调用决策模型对内容做结构化判定：本地规则或云端通义 token-plan 决策模型（decision-model）。支持 choice（选项）、score（打分）、noul（概率）三种问题类型，可混合并行评估，可选 image/images 图像输入。返回每题的选项、概率分布与置信度。',
     inputSchema: {
       type: 'object',
       properties: {
         state: { type: 'object', description: '待判定内容（任意结构，如 {text:"..."}）' },
         questions: { type: 'object', description: '问题定义，key 为题目名，值为 {type,instructions,criteria}' },
         provider: { type: 'string', description: 'local（本地规则）或 cloud（云端决策模型），默认取服务端配置' },
-        model: { type: 'string', description: '云端模型名，默认 decision-model-preview' },
+        model: { type: 'string', description: '云端模型名，默认 decision-model' },
+        image: { type: 'object', description: '单图输入：{url: 公网图片地址或 Base64 Data URL}' },
+        images: { type: 'array', items: { type: 'object' }, description: '多图输入（每个问题最多 4 张，每个请求最多 16 张）' },
       },
       required: ['state', 'questions'],
       additionalProperties: false,
@@ -1177,6 +1179,8 @@ const tools = [
         questions: args.questions || {},
         provider: args.provider,
         model: args.model,
+        image: args.image,
+        images: args.images,
       },
     }),
   },

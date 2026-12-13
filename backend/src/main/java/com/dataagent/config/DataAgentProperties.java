@@ -78,7 +78,7 @@ public class DataAgentProperties {
         private String provider = "local";
         private String baseUrl = "https://token-plan.maas.qianwenaiapi.com";
         private String apiKey;
-        private String model = "decision-model-preview";
+        private String model = "decision-model";
         private double confidenceThreshold = 0.9;
 
         public boolean isEnabled() {

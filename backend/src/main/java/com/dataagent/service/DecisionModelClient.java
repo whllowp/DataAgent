@@ -15,6 +15,7 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -41,7 +42,9 @@ public class DecisionModelClient {
 
     public Map<String, DecisionDtos.Answer> decide(Map<String, Object> state,
                                                    Map<String, DecisionDtos.Question> questions,
-                                                   String modelOverride) {
+                                                   String modelOverride,
+                                                   Map<String, Object> image,
+                                                   List<Map<String, Object>> images) {
         DataAgentProperties.Decision config = properties.getDecision();
         String baseUrl = config.getBaseUrl();
         if (baseUrl == null || baseUrl.isBlank()) {
@@ -75,6 +78,12 @@ public class DecisionModelClient {
                     questionNode.set("criteria", objectMapper.valueToTree(question.criteria()));
                 }
             }
+        }
+        if (image != null) {
+            payload.set("image", objectMapper.valueToTree(image));
+        }
+        if (images != null && !images.isEmpty()) {
+            payload.set("images", objectMapper.valueToTree(images));
         }
 
         JsonNode response = post(url, apiKey, payload);
@@ -123,10 +132,20 @@ public class DecisionModelClient {
         if (node == null || !node.isObject()) {
             return null;
         }
+        String type = node.path("type").isTextual() ? node.path("type").asText() : null;
         String choice = node.path("choice").isTextual() ? node.path("choice").asText() : null;
         Double confidence = node.path("confidence").isNumber() ? node.path("confidence").asDouble() : null;
         Double score = node.path("score").isNumber() ? node.path("score").asDouble() : null;
-        Double probability = node.path("probability").isNumber() ? node.path("probability").asDouble() : null;
+        Double probability = null;
+        JsonNode noulNode = node.path("noul");
+        if (noulNode.isNumber()) {
+            probability = noulNode.asDouble();
+        } else {
+            JsonNode probabilityNode = node.path("probability");
+            if (probabilityNode.isNumber()) {
+                probability = probabilityNode.asDouble();
+            }
+        }
         Map<String, Double> probabilities = new LinkedHashMap<>();
         JsonNode probabilitiesNode = node.path("probabilities");
         if (probabilitiesNode.isObject()) {
@@ -138,7 +157,18 @@ public class DecisionModelClient {
                 }
             }
         }
-        return new DecisionDtos.Answer(null, choice, probabilities, confidence, score, probability);
+        Map<String, String> legend = new LinkedHashMap<>();
+        JsonNode legendNode = node.path("legend");
+        if (legendNode.isObject()) {
+            Iterator<Map.Entry<String, JsonNode>> fields = legendNode.fields();
+            while (fields.hasNext()) {
+                Map.Entry<String, JsonNode> field = fields.next();
+                if (field.getValue().isTextual()) {
+                    legend.put(field.getKey(), field.getValue().asText());
+                }
+            }
+        }
+        return new DecisionDtos.Answer(type, choice, probabilities, confidence, score, probability, legend);
     }
 
     private String truncate(String value, int max) {

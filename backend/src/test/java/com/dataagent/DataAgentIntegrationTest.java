@@ -969,7 +969,7 @@ class DataAgentIntegrationTest {
                 java.util.Map.of("text", "加微信领红包 转账"),
                 java.util.Map.of("spam", new DecisionDtos.Question("choice", "是否垃圾广告",
                         java.util.Map.of("spam", "加微信 转账 中奖", "pass", "正常订单"))),
-                "local", null));
+                "local", null, null, null));
         assertEquals("local", result.provider());
         assertNotNull(result.answers().get("spam"));
         assertEquals("spam", result.answers().get("spam").choice());

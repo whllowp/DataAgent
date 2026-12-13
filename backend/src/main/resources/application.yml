@@ -133,7 +133,7 @@ dataagent:
     provider: ${DATAAGENT_DECISION_PROVIDER:local}
     base-url: ${DATAAGENT_DECISION_BASE_URL:https://token-plan.maas.qianwenaiapi.com}
     api-key: ${DATAAGENT_DECISION_API_KEY:}
-    model: ${DATAAGENT_DECISION_MODEL:decision-model-preview}
+    model: ${DATAAGENT_DECISION_MODEL:decision-model}
     confidence-threshold: ${DATAAGENT_DECISION_CONFIDENCE_THRESHOLD:0.9}
 
 logging:

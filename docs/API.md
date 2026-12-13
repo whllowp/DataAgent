@@ -433,7 +433,7 @@ X-User-Id: zhangsan
 
 ## 8. 决策模型
 
-DataAgent 提供统一的决策模型门面，同时支持**本地规则**与**云决策模型**（通义 Token Plan `decision-model-preview`）。
+DataAgent 提供统一的决策模型门面，同时支持**本地规则**与**云决策模型**（通义 Token Plan `decision-model`）。
 
 ### `POST /api/decision`
 
@@ -443,7 +443,7 @@ DataAgent 提供统一的决策模型门面，同时支持**本地规则**与**�
 {
   "state": {"text": "加微信领红包 转账"},
   "provider": "local",
-  "model": "decision-model-preview",
+  "model": "decision-model",
   "questions": {
     "spam": {
       "type": "choice",
@@ -456,8 +456,9 @@ DataAgent 提供统一的决策模型门面，同时支持**本地规则**与**�
 
 - `provider` 省略时取 `dataagent.decision.provider`；`local` 用内置规则（关键词打分，确定性、离线、无成本）；`cloud` 调用云端决策模型。
 - `cloud` 需要 `dataagent.decision.enabled=true` 且已配置 `api-key`，否则 503 / 400。
-- 三种题目类型：`choice`（选项 + 每选项概率 + confidence）、`score`（0–1 打分）、`noul`（0–1 概率）。
-- 返回 `{provider, model, answers, elapsedMs}`，`answers` 按题目 key 组织，每项含 `choice` / `probabilities` / `confidence`（或 `score` / `probability`）。
+- 三种题目类型：`choice`（选项 + 每选项概率 + confidence）、`score`（0–1 打分 + `legend`）、`noul`（0–1 概率）。
+- 可选 `image`（单图 `{url}`）与 `images`（多图），用于图像判定；本地规则忽略图像。
+- 返回 `{provider, model, answers, elapsedMs}`，`answers` 按题目 key 组织，每项含 `choice` / `probabilities` / `confidence`（或 `score` / `legend` / `probability`）。
 
 ### `GET /api/decision/status`
 
@@ -466,7 +467,7 @@ DataAgent 提供统一的决策模型门面，同时支持**本地规则**与**�
 ### 云决策模型对接（通义 Token Plan）
 
 - 端点 `POST https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1/systemone`，鉴权 `Authorization: Bearer <套餐 API Key>`（前缀 `sk-sp-`）。
-- 请求体 `{state, model:"decision-model-preview", questions}`；响应 `answers` 按 key 返回结构化结果（无代码围栏、无自然语言，输出 token 小，适合高频调用）。
+- 请求体 `{state, model:"decision-model", questions, image?, images?}`；响应 `answers` 按 key 返回结构化结果（无代码围栏、无自然语言，输出 token 小，适合高频调用）。
 - 配置（`application.yml` / 环境变量）：`DATAAGENT_DECISION_ENABLED`、`DATAAGENT_DECISION_PROVIDER`、`DATAAGENT_DECISION_BASE_URL`、`DATAAGENT_DECISION_API_KEY`、`DATAAGENT_DECISION_MODEL`、`DATAAGENT_DECISION_CONFIDENCE_THRESHOLD`（默认 0.9）。
 - 最佳实践：`confidence >= 阈值` 自动放行/隐藏，`< 阈值` 转人工（详见 `docs/DECISION-MODEL.md`）。
 

@@ -41,7 +41,7 @@ public class LocalDecisionModel {
     private DecisionDtos.Answer choice(DecisionDtos.Question question, String text) {
         Map<String, String> criteria = question.criteria() == null ? Map.of() : question.criteria();
         if (criteria.isEmpty()) {
-            return new DecisionDtos.Answer("choice", null, Map.of(), 0.0, null, null);
+            return new DecisionDtos.Answer("choice", null, Map.of(), 0.0, null, null, null);
         }
         Map<String, Double> scores = new LinkedHashMap<>();
         for (Map.Entry<String, String> entry : criteria.entrySet()) {
@@ -60,13 +60,13 @@ public class LocalDecisionModel {
             }
         }
         double confidence = total == 0.0 ? 0.0 : Math.min(0.99, bestScore / total);
-        return new DecisionDtos.Answer("choice", best, probabilities, round(confidence), null, null);
+        return new DecisionDtos.Answer("choice", best, probabilities, round(confidence), null, null, null);
     }
 
     private DecisionDtos.Answer score(DecisionDtos.Question question, String text) {
         Map<String, String> criteria = question.criteria() == null ? Map.of() : question.criteria();
         if (criteria.isEmpty()) {
-            return new DecisionDtos.Answer("score", null, null, 0.0, 0.5, null);
+            return new DecisionDtos.Answer("score", null, null, 0.0, 0.5, null, null);
         }
         List<String> levels = new ArrayList<>(criteria.keySet());
         double bestScore = -1.0;
@@ -80,13 +80,13 @@ public class LocalDecisionModel {
         }
         double scoreValue = levels.size() == 1 ? 0.0 : (double) bestIdx / (levels.size() - 1);
         double confidence = bestScore > 0.0 ? Math.min(0.9, 0.4 + bestScore * 0.1) : 0.0;
-        return new DecisionDtos.Answer("score", null, null, round(confidence), round(scoreValue), null);
+        return new DecisionDtos.Answer("score", null, null, round(confidence), round(scoreValue), null, null);
     }
 
     private DecisionDtos.Answer noul(DecisionDtos.Question question, String text) {
         Map<String, String> criteria = question.criteria() == null ? Map.of() : question.criteria();
         if (criteria.isEmpty()) {
-            return new DecisionDtos.Answer("noul", null, null, 0.0, null, 0.5);
+            return new DecisionDtos.Answer("noul", null, null, 0.0, null, 0.5, null);
         }
         int matched = 0;
         int totalTokens = 0;
@@ -104,7 +104,7 @@ public class LocalDecisionModel {
         double probability = totalTokens == 0 ? 0.5
                 : Math.min(1.0, Math.max(0.0, (double) matched / Math.max(1, totalTokens)));
         double confidence = Math.min(0.9, 0.3 + matched * 0.1);
-        return new DecisionDtos.Answer("noul", null, null, round(confidence), null, round(probability));
+        return new DecisionDtos.Answer("noul", null, null, round(confidence), null, round(probability), null);
     }
 
     private double optionScore(String option, String description, String text) {

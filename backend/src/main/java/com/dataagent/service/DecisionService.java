@@ -10,7 +10,7 @@ import java.util.Map;
 /**
  * Decision-model facade. Routes a {@link DecisionDtos.DecisionRequest} to either
  * the local rule-based model or the cloud decision model (Qianwen
- * {@code decision-model-preview}), so DataAgent supports both without changing
+ * {@code decision-model}), so DataAgent supports both without changing
  * the caller contract.
  */
 @Service
@@ -39,7 +39,8 @@ public class DecisionService {
         String model;
         if ("cloud".equals(provider)) {
             model = request.model() == null ? properties.getDecision().getModel() : request.model();
-            answers = cloudClient.decide(request.state(), request.questions(), model);
+            answers = cloudClient.decide(request.state(), request.questions(), model,
+                    request.image(), request.images());
         } else {
             model = "local-rules";
             answers = localModel.decide(request.state(), request.questions());

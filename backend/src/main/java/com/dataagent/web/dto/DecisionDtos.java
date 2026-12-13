@@ -1,5 +1,6 @@
 package com.dataagent.web.dto;
 
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -9,7 +10,7 @@ import java.util.Map;
  * for {@code score}, a 0..1 {@code probability} for {@code noul}).
  *
  * <p>The contract mirrors the Qianwen Token Plan decision model
- * ({@code POST /compatible-mode/v1/systemone}, model {@code decision-model-preview}).
+ * ({@code POST /compatible-mode/v1/systemone}, model {@code decision-model}).
  */
 public final class DecisionDtos {
 
@@ -29,17 +30,25 @@ public final class DecisionDtos {
             Map<String, Object> state,
             Map<String, Question> questions,
             String provider,
-            String model) {
+            String model,
+            Map<String, Object> image,
+            List<Map<String, Object>> images) {
     }
 
-    /** One structured answer. Only the fields relevant to the question type are populated. */
+    /**
+     * One structured answer. Only the fields relevant to the question type are
+     * populated: {@code choice}/{@code probabilities}/{@code confidence} for
+     * {@code choice}, {@code score}/{@code legend} for {@code score}, and
+     * {@code probability} (the wire field {@code noul}) for {@code noul}.
+     */
     public record Answer(
             String type,
             String choice,
             Map<String, Double> probabilities,
             Double confidence,
             Double score,
-            Double probability) {
+            Double probability,
+            Map<String, String> legend) {
     }
 
     /** Result of one decision call. */
