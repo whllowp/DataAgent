@@ -71,6 +71,9 @@ dataagent:
     allowed-origins: ${DATAAGENT_CORS_ORIGINS:http://127.0.0.1:49224,http://localhost:49224,http://127.0.0.1:5173,http://localhost:5173,http://127.0.0.1:61025,http://localhost:61025,http://127.0.0.1:*,http://localhost:*,dsh-app://*}
   demo:
     enabled: ${DATAAGENT_DEMO_ENABLED:true}
+  evolution:
+    # Explicit successful reuses needed before a non-VERIFIED query is proposed for promotion.
+    usage-promotion-threshold: ${DATAAGENT_EVOLUTION_USAGE_PROMOTION_THRESHOLD:3}
   query:
     default-max-rows: 500
     hard-max-rows: 5000

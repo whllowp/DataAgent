@@ -126,6 +126,20 @@ export function createApi({ baseUrl, token }) {
     approveMemoryCandidate: (id, body = {}) => request(`/api/memory/candidates/${id}/approve`, { method: 'POST', body }),
     rejectMemoryCandidate: (id, body = {}) => request(`/api/memory/candidates/${id}/reject`, { method: 'POST', body }),
     submitFeedback: (body) => request('/api/feedback', { method: 'POST', body }),
+    evolutionOverview: () => request('/api/evolution/overview'),
+    evolutionMetrics: () => request('/api/evolution/metrics'),
+    evolutionProposals: (status) => request(`/api/evolution/proposals${encodeQuery({ status })}`),
+    evolutionProposalsPage: ({ status, kind, q, page = 0, size = 20 } = {}) =>
+      request(`/api/evolution/proposals/page${encodeQuery({ status, kind, q, page, size })}`),
+    evolutionProposal: (id) => request(`/api/evolution/proposals/${id}`),
+    validateEvolutionProposal: (id) =>
+      request(`/api/evolution/proposals/${id}/validate`, { method: 'POST' }),
+    acceptEvolutionProposal: (id, body) =>
+      request(`/api/evolution/proposals/${id}/accept`, { method: 'POST', body }),
+    rejectEvolutionProposal: (id, body) =>
+      request(`/api/evolution/proposals/${id}/reject`, { method: 'POST', body }),
+    rollbackEvolutionProposal: (id, body) =>
+      request(`/api/evolution/proposals/${id}/rollback`, { method: 'POST', body }),
     etlOverview: () => request('/api/etl/overview'),
     etlWorkflows: () => request('/api/etl/workflows'),
     etlGraph: (id) => request(`/api/etl/workflows/${id}/graph`),

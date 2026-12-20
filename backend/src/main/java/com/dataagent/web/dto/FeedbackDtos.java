@@ -24,7 +24,9 @@ public final class FeedbackDtos {
             UUID metricId,
             UUID entityId,
             @Size(max = 120) String domain,
-            @Size(max = 120) String reviewer
+            @Size(max = 120) String reviewer,
+            /** Optional client idempotency key. Omitted -> deterministic content fingerprint. */
+            @Size(max = 128) String submissionKey
     ) {
     }
 
@@ -42,6 +44,7 @@ public final class FeedbackDtos {
             UUID entityId,
             UUID memoryId,
             UUID verifiedQueryId,
+            int replayCount,
             Instant createdAt
     ) {
     }
@@ -50,7 +53,10 @@ public final class FeedbackDtos {
             View feedback,
             MemoryDtos.MemoryView memory,
             VerifiedQueryDtos.View verifiedQuery,
-            List<MemoryDtos.MemoryView> conflicts
+            List<MemoryDtos.MemoryView> conflicts,
+            UUID evolutionProposalId,
+            boolean replayed,
+            int replayCount
     ) {
     }
 }

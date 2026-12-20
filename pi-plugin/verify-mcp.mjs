@@ -68,7 +68,7 @@ try {
   const tools = await request("tools/list", {});
   const list = tools.result?.tools ?? [];
   toolCount = list.length;
-  check("tools/list → " + toolCount + " tools (expected 71)", toolCount === 71);
+  check("tools/list → " + toolCount + " tools (expected 77)", toolCount === 77);
 
   // --- tools/call round-trips: real data through the whole chain ---
 

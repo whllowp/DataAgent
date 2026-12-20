@@ -784,7 +784,7 @@ DataAgent 提供统一的决策模型门面，同时支持**本地规则**与**�
 
 ### `POST /api/verified-queries/{id}/use`
 
-使用次数 +1，返回最新 view。
+使用次数 +1，返回最新 view。若目标不是 `VERIFIED` 且本次加一后达到 `dataagent.evolution.usage-promotion-threshold`（默认 3），服务端会强化或创建一条 `USAGE_PROMOTION` 待审提案；热度只产生候选，不会自动改变状态。达到阈值后的重复显式复用只强化同一个待审提案。
 
 ## 12. 长期记忆
 
@@ -910,7 +910,8 @@ POST /api/memory/candidates/{id}/reject
   "correction": "按城市统计 GMV 时必须过滤 PAID",
   "domain": "销售",
   "rating": 5,
-  "reviewer": "alice"
+  "reviewer": "alice",
+  "submissionKey": "client-retry-key-001"
 }
 ```
 
@@ -921,9 +922,16 @@ POST /api/memory/candidates/{id}/reject
   "feedback": { "...": "FeedbackView" },
   "memory": { "...": "MemoryView" },
   "verifiedQuery": { "...": "VerifiedQueryView（DRAFT）" },
-  "conflicts": []
+  "conflicts": [],
+  "evolutionProposalId": "uuid-or-null",
+  "replayed": false,
+  "replayCount": 0
 }
 ```
+
+同一事务会为新的 DRAFT 生成（或强化）一条 `CORRECTION_CERTIFY` 待审提案，其 ID 由 `evolutionProposalId` 返回；`status` 仍是 `DRAFT`，必须经过只读预检和管理员采纳才会晋级为 `VERIFIED`。提案证据中的 `submittedBy` 取认证主体；请求里的 `reviewer` 是反馈来源的兼容标签，不参与治理决策归因。
+
+`submissionKey` 可选、≤128 字符。同一租户内同键重放返回原来的反馈、记忆、草稿与提案：`replayed=true`、`replayCount` 为截至本次的重放次数，不重复生成资产，并写 `FEEDBACK_REPLAY` 审计事件；同键但请求内容不同返回 `409 FEEDBACK_IDEMPOTENCY_CONFLICT`。省略该键时，服务端按租户与规范化请求内容生成确定性内容指纹，同一内容重复提交同样按重放处理。详见 [受控自进化](SELF-EVOLUTION.md)。
 
 ## 13. 运维可观测与 SRE 基准
 
@@ -1450,7 +1458,208 @@ GET  /api/evolution/perf?rounds=10
 预算内的注入索引，`semantic/drift` 对比实时元数据与已存 term column 映射，
 `semantic/lineage` 组合物理血缘与语义 join。详见 [EVOLUTION-10.md](EVOLUTION-10.md)。
 
-## 23. curl 速查
+## 23. 受控自进化治理
+
+反馈与显式复用驱动的字段级提案：系统只生成候选与证据，**只读预检 + 管理员决策**才可能改变业务资产。此小节是治理闭环（`/overview`、`/metrics`、`/proposals/**`）；`/api/evolution/memory/**`、`/semantic/**`、`/extraction-lab` 等实验/只读接口见第 22 节。完整机制、字段语义、Studio 使用方式与验证证据见 [SELF-EVOLUTION.md](SELF-EVOLUTION.md)。
+
+```http
+GET  /api/evolution/overview
+GET  /api/evolution/metrics
+GET  /api/evolution/proposals?status=PENDING                  # 兼容的完整列表（无分页）
+GET  /api/evolution/proposals/page?status=&kind=&q=&page=0&size=20
+GET  /api/evolution/proposals/{id}
+POST /api/evolution/proposals/{id}/validate
+POST /api/evolution/proposals/{id}/accept
+POST /api/evolution/proposals/{id}/reject
+POST /api/evolution/proposals/{id}/rollback
+```
+
+权限：全部 `GET` 对任意已认证调用者开放；`validate` 需要 EXECUTE；`accept`、`reject`、`rollback` 需要 ADMIN。提案、修订、验证账本、概览与指标均按当前认证租户隔离；跨租户访问与不存在统一按 `404` 处理。所有决策者/操作者归因取自认证主体，**接口不接收 `reviewer` 字段**（旧客户端多传会被忽略，不能冒用他人）。
+
+### 读接口
+
+- `GET /overview` 返回当前租户聚合 `Overview`：
+
+```json
+{
+  "total": 21,
+  "pending": 2,
+  "accepted": 1,
+  "partiallyAccepted": 1,
+  "rejected": 16,
+  "rolledBack": 1,
+  "validatedPassed": 2,
+  "validatedFailed": 0,
+  "awaitingValidation": 16,
+  "staleValidations": 3,
+  "byKind": {"CORRECTION_CERTIFY": 19, "USAGE_PROMOTION": 2},
+  "generatedAt": "2026-12-21T03:28:25Z"
+}
+```
+
+业务状态计数互斥，分别对应 `PENDING` / `ACCEPTED` / `PARTIAL` / `REJECTED` / `ROLLED_BACK`；回滚后只计入 `rolledBack`。`validatedPassed` 是**当前仍新鲜有效**的通过数（stored `PASSED` 且目标/绑定哈希仍匹配）；`staleValidations` 是曾经通过但已失效；`validatedFailed` 是最近结论为 `FAILED`；`awaitingValidation` 是 `NOT_VALIDATED`。
+
+- `GET /proposals?status=`：兼容旧客户端的完整列表，`status` 可省略；新提案优先（创建时间倒序、ID 倒序）。
+- `GET /proposals/page`：审核队列推荐入口。
+
+| 参数 | 说明 |
+| --- | --- |
+| `status` | 可选：`PENDING` / `ACCEPTED` / `PARTIAL` / `REJECTED` / `ROLLED_BACK` |
+| `kind` | 可选：`CORRECTION_CERTIFY` / `USAGE_PROMOTION` |
+| `q` | 可选，≤200 字符；对标题、理由、证据 JSON 做忽略大小写的包含匹配（`%`/`_` 按字面量处理） |
+| `page` | 可选，从 `0` 开始，默认 `0`；负数按 `0` |
+| `size` | 可选，默认 `20`，限制在 `1..100` |
+
+返回 `ProposalPage`：`items: ProposalView[]`、`page`、`size`、`totalElements`、`totalPages`、`first`、`last`。`totalElements` 是过滤后的总数；空结果时 `totalPages=0` 且 `first`/`last` 均为 `true`。
+
+- `GET /metrics`：当前租户的只读治理指标，只聚合持久化提案，不执行 SQL、不改变任何状态。
+
+```json
+{
+  "total": 21, "pending": 2, "accepted": 1, "partiallyAccepted": 1, "rejected": 16, "rolledBack": 1,
+  "acceptanceRate": 0.1111,
+  "rollbackRate": 0.3333,
+  "avgTimeToDecisionSeconds": 0.0,
+  "avgTimeToRollbackSeconds": null,
+  "pendingOver24h": 0,
+  "oldestPendingAgeSeconds": null,
+  "freshValidated": 2, "staleValidated": 3, "failedValidated": 0, "awaitingValidation": 16,
+  "byKind": {"CORRECTION_CERTIFY": 19, "USAGE_PROMOTION": 2},
+  "trend": [{"date": "2026-12-21", "created": 21, "approved": 2, "rejected": 16, "rolledBack": 1}],
+  "byActor": [{"actor": "demo", "approved": 2, "rejected": 16, "rolledBack": 1}],
+  "generatedAt": "2026-12-21T03:28:25Z"
+}
+```
+
+计算口径（见 `EvolutionDtos.Metrics`）：
+
+- `acceptanceRate = (accepted + partiallyAccepted) / (accepted + partiallyAccepted + rejected)`；`rollbackRate = rolledBack / (accepted + partiallyAccepted + rolledBack)`。分母为 0 时比率为 `0.0`；返回四舍五入到 4 位小数的比例值，不是百分比字符串（`0.1111` 表示约 11.1%）。
+- `avgTimeToDecisionSeconds` 为有 `decidedAt` 的已批准/已驳回提案的 `decidedAt - createdAt` 平均值；`avgTimeToRollbackSeconds` 为已回滚提案的 `rolledBackAt - decidedAt` 平均值；无样本为 `null`。
+- `pendingOver24h` 为等待超过 24 小时的待审数；`oldestPendingAgeSeconds` 为最老待审的年龄秒数，无待审为 `null`。
+- `freshValidated` / `staleValidated` / `failedValidated` / `awaitingValidation` 与概览同口径。
+- `trend` 固定覆盖最近 **14 个 UTC 自然日**（旧→新）：`created` 按创建日；`approved` 统计 `ACCEPTED` / `PARTIAL` / `ROLLED_BACK` 按原始 `decidedAt` 所在日（回滚不会抹掉批准记录）；`rejected` 按 `decidedAt`；`rolledBack` 按 `rolledBackAt`。同一天可同时出现批准与回滚。
+- `byActor` 按认证操作者汇总批准、驳回、回滚次数，用于发现审阅集中度，不代表绩效因果。
+
+`ProposalView` 主要字段（详细示例的值为合成验证数据）：
+
+```json
+{
+  "id": "uuid",
+  "kind": "CORRECTION_CERTIFY",
+  "targetType": "VERIFIED_QUERY",
+  "targetId": "uuid",
+  "title": "依据用户纠正晋级已验证查询: 客户城市分布",
+  "rationale": "用户反馈提供了纠正后的 SQL；执行预检并人工批准后，才进入已验证查询上下文。",
+  "status": "PENDING",
+  "validationStatus": "PASSED",
+  "validationMessage": "只读预检通过: rows=8, elapsedMs=0",
+  "validatedAt": "2026-12-21T03:28:25Z",
+  "validationFreshness": {
+    "state": "CURRENT", "current": true, "changedFields": [],
+    "message": "预检结果与当前目标一致，上次结果：只读预检通过: rows=8, elapsedMs=0"
+  },
+  "occurrences": 1,
+  "lastSeenAt": "2026-12-21T03:28:25Z",
+  "decidedBy": null,
+  "decidedAt": null,
+  "resolutionNote": null,
+  "rolledBackBy": null,
+  "rolledBackAt": null,
+  "rollbackNote": null,
+  "hunks": [
+    {"id": "promote-status", "field": "status", "before": "DRAFT", "after": "VERIFIED", "reason": "..."},
+    {"id": "annotate-feedback", "field": "notes", "before": "初始备注", "after": "初始备注\n[evolution feedback=...] ...", "reason": "..."}
+  ],
+  "evidence": {"source": "USER_FEEDBACK", "feedbackId": "uuid", "correction": "...", "submittedBy": "demo"},
+  "target": {
+    "id": "uuid", "question": "客户城市分布", "sqlText": "SELECT ...", "datasourceId": "uuid",
+    "status": "DRAFT", "notes": "初始备注", "owner": "demo", "tags": null, "useCount": 0,
+    "updatedAt": "2026-12-21T03:28:25Z"
+  },
+  "revisions": [],
+  "validationAttempts": [
+    {
+      "id": "uuid", "proposalId": "uuid", "attemptNumber": 1, "outcome": "PASSED", "actor": "demo",
+      "message": "只读预检通过: rows=8, elapsedMs=0",
+      "sqlText": "SELECT ...", "sqlHash": "sha256...", "targetHash": "sha256...",
+      "changedFields": [], "rowCount": 8, "elapsedMs": 0, "createdAt": "2026-12-21T03:28:25Z"
+    }
+  ],
+  "lockVersion": 1,
+  "createdAt": "2026-12-21T03:28:25Z",
+  "updatedAt": "2026-12-21T03:28:25Z"
+}
+```
+
+`validationFreshness.state`：`NOT_VALIDATED`（从未预检）、`FAILED`（最近一次 SQL 或基线预检失败）、`CURRENT`（`current=true`，旧结论可采纳）、`STALE`（曾通过，但目标规范快照或数据源/SQL 绑定已变化）、`TARGET_MISSING`（曾通过但目标已不存在）。只有 `CURRENT` 可用于采纳。`changedFields` 使用目标字段名（如 `notes`、`sqlText`、`datasourceId`）。只改 `useCount` 等遥测字段不会使预检失效。
+
+`revisions` 按 `revisionNumber` 升序，每项含 `id`、`proposalId`、`revisionNumber`、`action`（`APPLY` / `ROLLBACK`）、`actor`、`summary`、`hunks`、`beforeState`、`afterState`、`createdAt`。`validationAttempts` 也按 `attemptNumber` 升序，是追加式账本：包括失败和异常在内的每次预检各占一行，后续决策或回滚不会删改。
+
+### `POST /api/evolution/proposals/{id}/validate`
+
+无请求体。仅 `PENDING` 可预检（否则 `409 INVALID_EVOLUTION_STATE`）。服务端在提案与目标的写锁下读取目标当前 SQL，经只读网关执行（`evolution-preflight`，最多 100 行，不采集计划），并检查每个 hunk 的 `before` 仍等于目标字段当前值。通过/失败都以 HTTP `200` 返回更新后的 `ProposalView`：
+
+- 全部条件满足：`validationStatus=PASSED`，记录 `validatedAt`、被执行 SQL/数据源绑定哈希与规范目标快照哈希，并追加 `outcome=PASSED` 尝试。
+- SQL 执行错误或异常：`validationStatus=FAILED`、`validationMessage` 给出原因、`rowCount` 可为空，并追加 `outcome=FAILED` 尝试；目标不变。
+- 补丁基线漂移（目标字段不再等于 `before`）：同样 `FAILED`，消息指出变化字段并说明「不能应用到当前目标；请恢复基线内容或重新提交反馈」，并追加含 `changedFields` 的 `FAILED` 尝试。重新预检不会把这种漂移「洗绿」。
+- 预检会推进 `lockVersion`；过期的界面版本随后决策会收到版本冲突。
+
+### `POST /api/evolution/proposals/{id}/accept`
+
+```json
+{
+  "hunkIds": ["promote-status", "annotate-feedback"],
+  "note": "已核对口径并确认预检结果",
+  "expectedLockVersion": 1
+}
+```
+
+请求体可省略。`hunkIds` 省略或为空表示全部应用；显式列出时只应用这些 hunk；`note` ≤1000；`expectedLockVersion` 可选，但 Studio/MCP 总是发送刚读取的 `lockVersion`。返回更新后的 `ProposalView`。
+
+- 仅 `PENDING`，否则 `409 INVALID_EVOLUTION_STATE`。
+- `expectedLockVersion` 与当前版本不一致：`409 EVOLUTION_VERSION_CONFLICT`，不写入任何字段；需刷新后重新审阅。
+- 必须最近一次预检 `PASSED` 且 `validationFreshness.current=true`：未通过/未预检 `409 EVOLUTION_NOT_VALIDATED`，已失效 `409 EVOLUTION_STALE_VALIDATION`。
+- 未知 `hunkId`：`400`，消息包含未知 ID。
+- 所有选中 hunk 的 `before` 必须仍等于当前字段值；任一不符返回 `409 EVOLUTION_CONFLICT`，整次决策不产生任何写入（先校验全部、再写入）。
+- 应用选中字段并保存目标，追加 `APPLY` 修订（`revisionNumber` 从 1 递增；记录实际应用 hunk 与应用前后快照）；全部选中 → `ACCEPTED`，部分 → `PARTIAL`；`decidedBy` / `decidedAt` 取服务端认证主体与时间，`resolutionNote` 为 `note`。
+
+### `POST /api/evolution/proposals/{id}/reject`
+
+```json
+{
+  "note": "该口径不适用于当前租户，退回补充证据",
+  "expectedLockVersion": 1
+}
+```
+
+`note` 去空白后必填，≤1000，否则 `400`；`expectedLockVersion` 可选。仅 `PENDING`；返回 `ProposalView`，`status=REJECTED`，写 `decidedBy` / `decidedAt` / `resolutionNote`。目标不变、不产生修订、不要求预检。`USAGE_PROMOTION` 的驳回同时把当前 `useCount` 记为冷却起点。过期版本 `409 EVOLUTION_VERSION_CONFLICT`。
+
+### `POST /api/evolution/proposals/{id}/rollback`
+
+```json
+{
+  "note": "回放发现该纠错样本不具代表性",
+  "expectedLockVersion": 3
+}
+```
+
+`note` ≤1000、可选，建议说明原因；`expectedLockVersion` 可选。仅 `ACCEPTED` / `PARTIAL` 且最近一条修订是 `APPLY` 时可回滚，否则 `409 INVALID_EVOLUTION_STATE`（重复回滚不会重复生效）。版本过期返回 `409 EVOLUTION_VERSION_CONFLICT`。
+
+- 对上次实际应用的每个 hunk 逆序检查目标字段当前值仍等于 `after`；任一不符返回 `409 EVOLUTION_ROLLBACK_CONFLICT`，不覆盖批准后的新编辑、不产生部分回滚。
+- 全部相符则逆序恢复 `before`，保存目标并追加 `ROLLBACK` 修订（记录回滚前后快照与实际恢复的 hunk），置 `status=ROLLED_BACK`。
+- 批准记录不可变：`decidedBy`、`decidedAt`、`resolutionNote` 保持原值；撤回信息写入 `rolledBackBy` / `rolledBackAt` / `rollbackNote`。`USAGE_PROMOTION` 回滚同样设置冷却起点。
+
+### 信号、审计与配置
+
+- 反馈提交：`POST /api/feedback` 仍在同一事务创建/强化记忆、DRAFT Verified Query 与 `CORRECTION_CERTIFY` 提案，返回 `evolutionProposalId`；反馈请求可带 `submissionKey`（≤128）。重放响应含 `replayed` / `replayCount`；同一键用于不同内容返回 `409 FEEDBACK_IDEMPOTENCY_CONFLICT`。
+- 显式复用：`POST /api/verified-queries/{id}/use` 每次加一；非 `VERIFIED` 且达到阈值时生成/强化唯一待审 `USAGE_PROMOTION`；驳回/回滚后须额外积累一个完整阈值的新复用（冷却）才能再次生成，不靠历史热度立即重新入队。
+- 审计动作：`EVOLUTION_PROPOSAL_CREATED`、`EVOLUTION_PROPOSAL_REINFORCED`、`EVOLUTION_VALIDATE`、`EVOLUTION_ACCEPT`、`EVOLUTION_REJECT`、`EVOLUTION_ROLLBACK`，以及反馈侧 `FEEDBACK_SUBMIT` / `FEEDBACK_REPLAY`；可经 `GET /api/audit?action=EVOLUTION_ACCEPT` 查询。验证账本是独立追加表，不依赖审计清理策略。
+- 晋级阈值：`dataagent.evolution.usage-promotion-threshold`，环境变量 `DATAAGENT_EVOLUTION_USAGE_PROMOTION_THRESHOLD`，默认 `3`，最小 `1`；冷却期也按同一阈值的新复用次数计。
+- `VerifiedQueryService.context` 只返回 `VERIFIED` 查询，草稿或被回滚资产不会进入 Agent few-shot 上下文。
+- MCP 工具（本地 `mcp-server` 经同一 HTTP API，不直连数据库）：`dataagent_evolution_overview`、`dataagent_evolution_metrics`、`dataagent_list_evolution_proposals`、`dataagent_get_evolution_proposal`、`dataagent_validate_evolution_proposal`、`dataagent_decide_evolution_proposal`。最后一个把 `proposalId`、`action`（`accept`/`reject`/`rollback`）、刚读取的 `expectedLockVersion` 与可选 `hunkIds`/`note` 交给同一治理服务；`reject` 的 `note` 必填，`accept`/`rollback` 可选，权限与冲突语义和 REST 完全一致。
+
+
+## 24. curl 速查
 
 ```bash
 TOKEN=dataagent-dev-token

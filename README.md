@@ -27,6 +27,7 @@
    - **Verified Query**：人工审核的 Q→SQL 目录，支持只读验证、回归和 few-shot 检索
    - **长期记忆**：跨会话保存用户偏好、业务决策、事实、SQL 模式和待确认问题；对话结束自动抽取候选，人工审核后入库，支持冲突提示与提升为知识库
    - **反馈闭环**：用户纠错一键沉淀为长期记忆 + DRAFT Verified Query
+   - **受控自进化治理**：用户纠错与显式复用热度只生成待审提案；只读 SQL 预检、绑定校验、字段级补丁、人工全量/部分采纳、内容冲突保护与追加式回滚修订，让草稿安全晋级为已验证查询
    - **审计与治理**：SQL 执行/拦截、数据源变更、记忆审核、反馈等不可变审计事件
    - **查询缓存与并发保护**：短 TTL 结果缓存、全局/数据源级并发上限、429 背压
    - **表级/字段级血缘**：SQL 资产、Verified Query、语义实体与物理表/字段的影响分析
@@ -64,7 +65,7 @@
    - 同一个 React 组件也构建为独立页面：`http://127.0.0.1:8080/studio/`
 
 3. **DSH 大模型 + MCP 工具**
-   - **71 个 `dataagent_*` MCP 工具**：列数据源、看表结构、只读执行、取计划、分析、对比、搜知识库、保存知识、标记解决、查历史、看统计，以及 SQL 资产、语义上下文、设计助手、语义沉淀、手动同步、运维概览、SRE 基准、已验证查询、长期记忆、候选审核、反馈闭环、审计、血缘、PII、ETL/DolphinScheduler、OpenLineage、Run 血缘、RSI、记忆 dreaming/context/wiki、ontology 编译/可回答性/join/impact、高危 SQL 评分/改写/十轮优化、会话查看/终止/队列、数据导出/导出列表/导出下载、知识库累积、决策模型判定/状态
+   - **77 个 `dataagent_*` MCP 工具**：列数据源、看表结构、只读执行、取计划、分析、对比、搜知识库、保存知识、标记解决、查历史、看统计，以及 SQL 资产、语义上下文、设计助手、语义沉淀、手动同步、运维概览、SRE 基准、已验证查询、长期记忆、候选审核、反馈闭环、审计、血缘、PII、ETL/DolphinScheduler、OpenLineage、Run 血缘、RSI、记忆 dreaming/context/wiki、ontology 编译/可回答性/join/impact、高危 SQL 评分/改写/十轮优化、会话查看/终止/队列、数据导出/导出列表/导出下载、知识库累积、决策模型判定/状态，以及受控自进化的概览/指标/分页检索/详情/只读预检/人工决策
    - 面板生成包含 SQL、真实计划、静态发现和约束的 Prompt
    - 模型可继续调用工具验证，而不是凭空给建议
    - 验证后的结论可回写知识库与语义层
@@ -72,6 +73,7 @@
 ![AI 优化与执行计划](docs/images/studio-optimize.png)
 
 ![语义层与新特性设计助手](docs/images/semantic-layer.png)
+![受控自进化治理面板](docs/images/self-evolution-governance.png)
 
 ![运维可观测与 SRE 基准](docs/images/ops-overview.png)
 
@@ -120,7 +122,7 @@ flowchart LR
   SEM --> SYNC
 ```
 
-更完整的设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，语义层见 [docs/SEMANTIC.md](docs/SEMANTIC.md)，Ontology 编译/可回答性见 [docs/ONTOLOGY.md](docs/ONTOLOGY.md)，长期记忆见 [docs/MEMORY.md](docs/MEMORY.md)，记忆分层/dreaming 见 [docs/MEMORY-HIERARCHY.md](docs/MEMORY-HIERARCHY.md)，治理/缓存/血缘见 [docs/GOVERNANCE.md](docs/GOVERNANCE.md)，ETL/DolphinScheduler 见 [docs/ETL-LINEAGE.md](docs/ETL-LINEAGE.md)，安全/租户/PII 见 [docs/SECURITY.md](docs/SECURITY.md)，韧性/Redis 见 [docs/RESILIENCE.md](docs/RESILIENCE.md)，RSI 见 [docs/RSI.md](docs/RSI.md)，DSH 端云可观测/小宠物见 [docs/DSH-OBSERVABILITY.md](docs/DSH-OBSERVABILITY.md)，业界对标见 [docs/INDUSTRY-BENCHMARK.md](docs/INDUSTRY-BENCHMARK.md)，接口见 [docs/API.md](docs/API.md)，DSH 集成见 [docs/DSH-INTEGRATION.md](docs/DSH-INTEGRATION.md)。
+更完整的设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，语义层见 [docs/SEMANTIC.md](docs/SEMANTIC.md)，Ontology 编译/可回答性见 [docs/ONTOLOGY.md](docs/ONTOLOGY.md)，长期记忆见 [docs/MEMORY.md](docs/MEMORY.md)，记忆分层/dreaming 见 [docs/MEMORY-HIERARCHY.md](docs/MEMORY-HIERARCHY.md)，治理/缓存/血缘见 [docs/GOVERNANCE.md](docs/GOVERNANCE.md)，ETL/DolphinScheduler 见 [docs/ETL-LINEAGE.md](docs/ETL-LINEAGE.md)，安全/租户/PII 见 [docs/SECURITY.md](docs/SECURITY.md)，韧性/Redis 见 [docs/RESILIENCE.md](docs/RESILIENCE.md)，RSI 见 [docs/RSI.md](docs/RSI.md)，受控自进化治理见 [docs/SELF-EVOLUTION.md](docs/SELF-EVOLUTION.md)，DSH 端云可观测/小宠物见 [docs/DSH-OBSERVABILITY.md](docs/DSH-OBSERVABILITY.md)，业界对标见 [docs/INDUSTRY-BENCHMARK.md](docs/INDUSTRY-BENCHMARK.md)，接口见 [docs/API.md](docs/API.md)，DSH 集成见 [docs/DSH-INTEGRATION.md](docs/DSH-INTEGRATION.md)。
 
 > **语义层演示口径**：内置 GMV、客单价、订单量、有效订单、渠道、大促等定义是示例，`owner=demo`、`status=DRAFT`；正式使用前请由业务/数据负责人替换并改为 `ACTIVE`。
 
@@ -218,7 +220,7 @@ dataagent/
 │     └─ application.yml
 ├─ studio/                   React + esbuild 源码（独立页 + DSH Client）
 ├─ dsh-plugin/               DSH bundle（client.js 构建生成；patch/icon/locale 入库）
-├─ mcp-server/              零依赖 MCP stdio 工具桥（71 个工具）
+├─ mcp-server/              零依赖 MCP stdio 工具桥（77 个工具）
 ├─ docs/                     架构、API、语义层、DSH 集成
 ├─ scripts/                  构建、运行、冒烟
 ├─ docker-compose.yml
@@ -234,6 +236,7 @@ dataagent/
 | `DATAAGENT_SECRET_KEY` | `dataagent-dev-secret-change-me` | 数据源密码 AES-GCM 密钥，生产必须改且持久化 |
 | `DATAAGENT_CORS_ORIGINS` | 本地 49224/5173、DSH 61025、`dsh-app://*` | 允许的端侧来源 |
 | `DATAAGENT_DEMO_ENABLED` | `true` | 是否创建 H2 演示库 |
+| `DATAAGENT_EVOLUTION_USAGE_PROMOTION_THRESHOLD` | `3` | 非 VERIFIED 查询的显式复用次数达到该值时生成/强化待审晋级提案（最小 1，不会自动晋级） |
 | `METADATA_DB_URL` | H2 file `./data/dataagent` | 元数据库；生产用 PostgreSQL |
 | `METADATA_DB_USER` / `METADATA_DB_PASSWORD` | `sa` / 空 | 元数据库账号 |
 | `DATAAGENT_USER` | `dsh-agent` | MCP 工具调用时写入历史的用户标识 |
@@ -271,7 +274,7 @@ java -jar backend/target/dataagent-cloud-0.1.0.jar
 ## 开发与测试
 
 ```powershell
-# 后端单元 + 集成测试（89 个）
+# 后端单元 + 集成测试（105 个）
 cd backend
 mvn test
 
@@ -290,7 +293,7 @@ backend/src/main/resources/static/studio/app.js
 dsh-plugin/client.js
 ```
 
-测试覆盖：SQL 守卫、静态规则、计划解析（PostgreSQL/MySQL/H2）、真实 H2 查询、执行计划、知识沉淀、SQL 资产缓存、语义上下文/设计、Ontology 关系、Verified Query 验证、长期记忆强化/提升知识、对话候选抽取/审核、冲突检测、纠错反馈闭环、记忆 dreaming/wiki/注入上下文、记忆检索评测/矛盾检测/压缩、ontology 编译/可回答性/血缘映射、查询结果缓存、审计、表级/字段级血缘、ETL/DolphinScheduler 导入与 REST 拉取、目标 schema 字段映射、OpenLineage job/run、RSI 十代演进、PII 脱敏、API Key 角色/ACL/租户、审计导出、OpenAPI 契约、定期同步幂等、运维概览、SRE 基准执行、API Token。
+测试覆盖：SQL 守卫、静态规则、计划解析（PostgreSQL/MySQL/H2）、真实 H2 查询、执行计划、知识沉淀、SQL 资产缓存、语义上下文/设计、Ontology 关系、Verified Query 验证、长期记忆强化/提升知识、对话候选抽取/审核、冲突检测、纠错反馈闭环、记忆 dreaming/wiki/注入上下文、记忆检索评测/矛盾检测/压缩、ontology 编译/可回答性/血缘映射、查询结果缓存、审计、表级/字段级血缘、ETL/DolphinScheduler 导入与 REST 拉取、目标 schema 字段映射、OpenLineage job/run、RSI 十代演进、PII 脱敏、API Key 角色/ACL/租户、审计导出、OpenAPI 契约、定期同步幂等、运维概览、SRE 基准执行、受控自进化治理（服务端归因、字段级补丁、全量/部分采纳、预检新鲜度与漂移、追加式预检账本、乐观并发、幂等反馈与晋升冷却、回滚与租户隔离）、API Token。
 
 定期同步可用临时端口验证，不需要等 30 分钟：
 
@@ -337,6 +340,27 @@ lineage:  semanticJoins=3 confidence=0.783 gaps=2
 
 See [docs/EVOLUTION-10.md](docs/EVOLUTION-10.md) for the round-by-round tables
 and boundaries.
+
+## 受控自进化：反馈与复用驱动的提案治理
+
+参考 QwenPaw-Data 的「反馈 → 字段级补丁 → 审核/部分采纳 → 回滚」与 auto-ontology 的「候选与认证分离」，本仓库为业务资产新增了一条**可审计、可回滚、默认不自动生效**的演进通道：
+
+- 用户纠错在同一事务生成 DRAFT Verified Query 与 `CORRECTION_CERTIFY` 提案；显式 `use` 达到阈值才产生 `USAGE_PROMOTION` 候选（驳回/回滚后需冷却期的新复用）。可选 `submissionKey` 让重放幂等。
+- 只读预检执行目标 SQL、绑定完整目标快照与 SQL/数据源哈希；目标改动后旧通过结论立即失效，基线漂移直接显式失败。每次预检都追加一条不可修改的尝试记录，失败也有据可查。
+- Studio 与 MCP 共用同一治理 API：服务端分页/搜索/指标、字段级前后对照、全量/部分采纳、必填原因的驳回、保留原批准记录的追加式回滚；决策归因取认证主体，`expectedLockVersion` 与字段前置条件防止覆盖并发操作。
+- `VERIFIED` 才进入 Agent few-shot 上下文。预检只证明可执行与基线适用，不等于业务口径正确；本次不修改 SQL 正文，也不声称答案准确率提升。
+
+![治理面板与预检历史](docs/images/self-evolution-governance.png)
+
+```http
+GET  /api/evolution/overview
+GET  /api/evolution/metrics
+GET  /api/evolution/proposals/page?status=PENDING&kind=&q=&page=0&size=20
+POST /api/evolution/proposals/{id}/validate
+POST /api/evolution/proposals/{id}/accept | reject | rollback
+```
+
+接口契约见 [docs/API.md](docs/API.md#23-受控自进化治理)，机制、Studio 使用与验证证据见 [docs/SELF-EVOLUTION.md](docs/SELF-EVOLUTION.md)，十轮优化记录见 [docs/SELF-EVOLUTION-10.md](docs/SELF-EVOLUTION-10.md)。
 
 ## Performance: 40% target
 

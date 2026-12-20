@@ -30,19 +30,22 @@ public class VerifiedQueryService {
     private final JdbcQueryService jdbcQueries;
     private final DatasourceService datasources;
     private final EmbeddingService embeddings;
+    private final SelfEvolutionService selfEvolution;
 
     public VerifiedQueryService(VerifiedQueryRepository queries,
                                 SemanticMetricRepository metrics,
                                 SemanticEntityRepository entities,
                                 JdbcQueryService jdbcQueries,
                                 DatasourceService datasources,
-                                EmbeddingService embeddings) {
+                                EmbeddingService embeddings,
+                                SelfEvolutionService selfEvolution) {
         this.queries = queries;
         this.metrics = metrics;
         this.entities = entities;
         this.jdbcQueries = jdbcQueries;
         this.datasources = datasources;
         this.embeddings = embeddings;
+        this.selfEvolution = selfEvolution;
     }
 
     @Transactional(readOnly = true)
@@ -65,26 +68,30 @@ public class VerifiedQueryService {
 
     @Transactional
     public VerifiedQueryDtos.View update(UUID id, VerifiedQueryDtos.Request request) {
-        VerifiedQuery item = required(id);
+        VerifiedQuery item = requiredForUpdate(id);
         apply(item, request);
         return view(queries.save(item));
     }
 
     @Transactional
     public void delete(UUID id) {
-        queries.delete(required(id));
+        queries.delete(requiredForUpdate(id));
     }
 
     @Transactional
     public VerifiedQueryDtos.View use(UUID id) {
-        VerifiedQuery item = required(id);
+        // Target lock: serializes reuse counting with content-checked evolution
+        // decisions and other writers, so useCount/cooldown never lose updates.
+        VerifiedQuery item = requiredForUpdate(id);
         item.setUseCount(item.getUseCount() + 1);
-        return view(queries.save(item));
+        queries.save(item);
+        selfEvolution.suggestFromUsage(item);
+        return view(item);
     }
 
     @Transactional
     public VerifiedQueryDtos.ValidateResult validate(UUID id) {
-        VerifiedQuery item = required(id);
+        VerifiedQuery item = requiredForUpdate(id);
         UUID datasourceId = item.getDatasourceId();
         if (datasourceId == null) {
             datasourceId = datasources.list().stream().findFirst()
@@ -125,13 +132,18 @@ public class VerifiedQueryService {
     public List<VerifiedQueryDtos.View> context(String query, Set<UUID> metricIds, Set<UUID> entityIds) {
         Set<VerifiedQuery> found = new LinkedHashSet<>();
         for (UUID metricId : metricIds) {
-            found.addAll(queries.findByMetricOrEntity(metricId, null));
+            queries.findByMetricOrEntity(metricId, null).stream()
+                    .filter(item -> "VERIFIED".equalsIgnoreCase(item.getStatus()))
+                    .forEach(found::add);
         }
         for (UUID entityId : entityIds) {
-            found.addAll(queries.findByMetricOrEntity(null, entityId));
+            queries.findByMetricOrEntity(null, entityId).stream()
+                    .filter(item -> "VERIFIED".equalsIgnoreCase(item.getStatus()))
+                    .forEach(found::add);
         }
         if (!blank(query)) {
-            found.addAll(embeddings.rank(query, queries.findAll(),
+            found.addAll(embeddings.rank(query, queries.findAll().stream()
+                            .filter(item -> "VERIFIED".equalsIgnoreCase(item.getStatus())).toList(),
                     item -> item.getQuestion() + " " + item.getSqlText() + " "
                             + (item.getTags() == null ? "" : item.getTags()),
                     8));
@@ -169,6 +181,11 @@ public class VerifiedQueryService {
 
     private VerifiedQuery required(UUID id) {
         return queries.findById(id)
+                .orElseThrow(() -> new IllegalArgumentException("已验证查询不存在: " + id));
+    }
+
+    private VerifiedQuery requiredForUpdate(UUID id) {
+        return queries.findForUpdate(id)
                 .orElseThrow(() -> new IllegalArgumentException("已验证查询不存在: " + id));
     }
 

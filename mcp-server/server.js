@@ -608,7 +608,7 @@ const tools = [
   },
   {
     name: 'dataagent_submit_feedback',
-    description: '用户纠错/反馈闭环：一键沉淀为长期记忆，并在提供 correctedSql 时创建 DRAFT verified query。',
+    description: '用户纠错/反馈闭环：沉淀长期记忆与待审反馈；提供 correctedSql 时创建 DRAFT verified query，并生成待只读预检和人工采纳的演进提案，绝不会直接晋级或改写知识。请传稳定的 submissionKey，网络重试可安全去重。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -624,11 +624,103 @@ const tools = [
         entityId: { type: 'string' },
         domain: { type: 'string' },
         reviewer: { type: 'string' },
+        submissionKey: { type: 'string', minLength: 1, maxLength: 200, description: '调用方生成的幂等键；同一键重试返回原反馈与提案，不重复累计次数' },
       },
       required: ['question', 'correction'],
       additionalProperties: false,
     },
     handler: (args) => api('/api/feedback', { method: 'POST', body: args }),
+  },
+  {
+    name: 'dataagent_evolution_overview',
+    description: '查看自进化治理概览：待审/采纳/驳回/回滚数量、按信号类型分布与预检有效性汇总。只读。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true },
+    handler: () => api('/api/evolution/overview'),
+  },
+  {
+    name: 'dataagent_evolution_metrics',
+    description: '查看自进化治理指标：采纳率、回滚率、平均审阅耗时、待审超 24h、按操作者吞吐与近 14 天动作趋势。只读。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true },
+    handler: () => api('/api/evolution/metrics'),
+  },
+  {
+    name: 'dataagent_list_evolution_proposals',
+    description: '分页检索待审或历史演进提案，可按状态、信号类型与关键词筛选。返回补丁前后对比、证据、预检新鲜度与 lockVersion；只读，不改变任何提案。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', enum: ['PENDING', 'ACCEPTED', 'PARTIAL', 'REJECTED', 'ROLLED_BACK'] },
+        kind: { type: 'string', enum: ['CORRECTION_CERTIFY', 'USAGE_PROMOTION'] },
+        q: { type: 'string', maxLength: 120, description: '匹配标题、理由或证据 JSON 的关键词' },
+        page: { type: 'integer', minimum: 0, default: 0 },
+        size: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+    handler: (args) => {
+      const params = new URLSearchParams();
+      for (const key of ['status', 'kind', 'q', 'page', 'size']) {
+        if (args[key] !== undefined && args[key] !== '') params.set(key, String(args[key]));
+      }
+      return api(`/api/evolution/proposals/page?${params.toString()}`);
+    },
+  },
+  {
+    name: 'dataagent_get_evolution_proposal',
+    description: '读取单个演进提案的完整内容：字段补丁前后值、目标当前上下文、校验证据、新鲜度、决策与回滚修订。只读。',
+    inputSchema: {
+      type: 'object',
+      properties: { proposalId: { type: 'string', description: '演进提案 UUID' } },
+      required: ['proposalId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+    handler: (args) => api(`/api/evolution/proposals/${encodeURIComponent(args.proposalId)}`),
+  },
+  {
+    name: 'dataagent_validate_evolution_proposal',
+    description: '对待审提案运行只读 SQL 预检，并记录 PASSED/FAILED、目标快照哈希与错误。它不会采纳或改写知识；若返回 validationFreshness.state 为 STALE，需重新调用本工具。',
+    inputSchema: {
+      type: 'object',
+      properties: { proposalId: { type: 'string', description: '待审提案 UUID' } },
+      required: ['proposalId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    handler: (args) => api(`/api/evolution/proposals/${encodeURIComponent(args.proposalId)}/validate`, { method: 'POST' }),
+  },
+  {
+    name: 'dataagent_decide_evolution_proposal',
+    description: '人工治理决定：accept 采纳（可只传 hunkIds 部分采纳）、reject 驳回或 rollback 回滚。仅在用户明确审阅并授权该决定后调用，禁止自动采纳；需要管理员权限与刚读取的 expectedLockVersion，版本过期会返回 409，请刷新提案后重新确认，不要盲目重试。reject 必须填写 note；accept/rollback 的 note 可选，建议 rollback 说明原因。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        proposalId: { type: 'string' },
+        action: { type: 'string', enum: ['accept', 'reject', 'rollback'] },
+        expectedLockVersion: { type: 'integer', minimum: 0, description: '审阅时 ProposalView.lockVersion；其他操作后旧版本失效' },
+        hunkIds: { type: 'array', items: { type: 'string' }, description: 'accept 可选：仅应用列出的补丁；省略则全选' },
+        note: { type: 'string', maxLength: 1000, description: '审阅说明；reject/rollback 必填，accept 可选' },
+      },
+      required: ['proposalId', 'action', 'expectedLockVersion'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+    handler: (args) => {
+      const id = encodeURIComponent(args.proposalId);
+      const body = { note: args.note, expectedLockVersion: args.expectedLockVersion };
+      if (args.action === 'accept') {
+        if (args.hunkIds !== undefined) body.hunkIds = args.hunkIds;
+        return api(`/api/evolution/proposals/${id}/accept`, { method: 'POST', body });
+      }
+      if (!args.note || !String(args.note).trim()) throw new Error(`${args.action} 需要填写审阅说明 note`);
+      if (args.action === 'reject') {
+        return api(`/api/evolution/proposals/${id}/reject`, { method: 'POST', body });
+      }
+      return api(`/api/evolution/proposals/${id}/rollback`, { method: 'POST', body });
+    },
   },
   {
     name: 'dataagent_audit_overview',

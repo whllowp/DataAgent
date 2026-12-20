@@ -240,6 +240,17 @@ export function SqlStudio({ embedded = false }) {
   const [rsiLoading, setRsiLoading] = React.useState(false);
   const [rsiRunning, setRsiRunning] = React.useState(false);
   const [rsiError, setRsiError] = React.useState('');
+  const [evolutionOpen, setEvolutionOpen] = React.useState(false);
+  const [evolutionOverview, setEvolutionOverview] = React.useState(null);
+  const [evolutionMetrics, setEvolutionMetrics] = React.useState(null);
+  const [evolutionProposals, setEvolutionProposals] = React.useState([]);
+  const [evolutionSelectedId, setEvolutionSelectedId] = React.useState('');
+  const [evolutionLoading, setEvolutionLoading] = React.useState(false);
+  const [evolutionBusy, setEvolutionBusy] = React.useState('');
+  const [evolutionError, setEvolutionError] = React.useState('');
+  const [evolutionView, setEvolutionView] = React.useState({ status: 'ALL', kind: '', q: '', page: 0 });
+  const [evolutionPageInfo, setEvolutionPageInfo] = React.useState(null);
+  const evolutionRequestRef = React.useRef(0);
   const [etlOpen, setEtlOpen] = React.useState(false);
   const [etlLoading, setEtlLoading] = React.useState(false);
   const [etlError, setEtlError] = React.useState('');
@@ -511,6 +522,109 @@ export function SqlStudio({ embedded = false }) {
       showToast(error.message, 'error');
     } finally {
       setRsiRunning(false);
+    }
+  }
+
+  async function fetchEvolutionData(preferredId, view = evolutionView) {
+    const seq = ++evolutionRequestRef.current;
+    let nextPage = view.page || 0;
+    const queryPage = (page) => api.evolutionProposalsPage({
+      status: view.status === 'ALL' ? undefined : view.status,
+      kind: view.kind || undefined,
+      q: view.q || undefined,
+      page,
+      size: EVOLUTION_PAGE_SIZE,
+    });
+    const [overview, first, metrics] = await Promise.all([
+      api.evolutionOverview(), queryPage(nextPage), api.evolutionMetrics(),
+    ]);
+    let pageResult = first;
+    // Decisions can shorten a filtered queue: step back to the last non-empty page.
+    if (!pageResult.items.length && pageResult.totalElements > 0 && nextPage >= pageResult.totalPages) {
+      nextPage = Math.max(0, pageResult.totalPages - 1);
+      pageResult = await queryPage(nextPage);
+    }
+    if (seq !== evolutionRequestRef.current) return;
+    const list = Array.isArray(pageResult.items) ? pageResult.items : [];
+    setEvolutionOverview(overview);
+    setEvolutionMetrics(metrics);
+    setEvolutionProposals(list);
+    setEvolutionPageInfo(pageResult);
+    setEvolutionView((current) => ({ ...current, page: pageResult.page }));
+    setEvolutionSelectedId((current) => {
+      const wanted = preferredId === undefined ? current : preferredId;
+      return list.some((item) => item.id === wanted) ? wanted : (list[0]?.id || '');
+    });
+  }
+
+  async function loadEvolution() {
+    setEvolutionLoading(true);
+    setEvolutionError('');
+    try {
+      await fetchEvolutionData(undefined);
+    } catch (error) {
+      setEvolutionError(error.message);
+    } finally {
+      setEvolutionLoading(false);
+    }
+  }
+
+  async function changeEvolutionView(patch) {
+    const next = { ...evolutionView, page: 0, ...patch };
+    setEvolutionView(next);
+    setEvolutionLoading(true);
+    setEvolutionError('');
+    try {
+      await fetchEvolutionData('', next);
+    } catch (error) {
+      setEvolutionError(error.message);
+    } finally {
+      setEvolutionLoading(false);
+    }
+  }
+
+  async function runEvolutionAction(id, action, body = {}) {
+    if (evolutionBusy) return;
+    setEvolutionBusy(action);
+    setEvolutionError('');
+    try {
+      let updated;
+      if (action === 'validate') updated = await api.validateEvolutionProposal(id);
+      else {
+        // Server-side CAS: a decision carries the version the reviewer actually saw.
+        const current = evolutionProposals.find((item) => item.id === id);
+        const guarded = { ...body, expectedLockVersion: current?.lockVersion ?? null };
+        if (action === 'accept') updated = await api.acceptEvolutionProposal(id, guarded);
+        else if (action === 'reject') updated = await api.rejectEvolutionProposal(id, guarded);
+        else if (action === 'rollback') updated = await api.rollbackEvolutionProposal(id, guarded);
+      }
+      if (!updated) throw new Error(`未知的演进操作：${action}`);
+      await fetchEvolutionData(id);
+      if (action === 'validate') {
+        const passed = updated.validationStatus === 'PASSED';
+        showToast(
+          passed
+            ? '只读预检通过，请审阅补丁后决定是否采纳。'
+            : `只读预检未通过：${updated.validationMessage || '请检查数据源与 SQL'}`,
+          passed ? 'success' : 'error',
+        );
+      } else if (action === 'accept') {
+        showToast(updated.status === 'PARTIAL' ? '已部分采纳：仅应用选中的补丁。' : '已采纳并写入修订历史。', 'success');
+      } else if (action === 'reject') {
+        showToast('提案已驳回，原因已记录。', 'success');
+      } else if (action === 'rollback') {
+        showToast('已回滚到采纳前状态，并保留回滚修订。', 'success');
+      }
+    } catch (error) {
+      setEvolutionError(error.message);
+      showToast(error.message, 'error');
+      if (error.code === 'EVOLUTION_CONFLICT' || error.code === 'EVOLUTION_STALE_VALIDATION'
+        || error.code === 'EVOLUTION_NOT_VALIDATED' || error.code === 'EVOLUTION_ROLLBACK_CONFLICT'
+        || error.code === 'EVOLUTION_VERSION_CONFLICT') {
+        await fetchEvolutionData(id).catch(() => {});
+      }
+    } finally {
+      setEvolutionBusy('');
     }
   }
 
@@ -1078,6 +1192,13 @@ export function SqlStudio({ embedded = false }) {
           <button className="da-icon-btn" onClick={() => { setRsiOpen(true); if (!rsiOverview) loadRsi(); }} title="RSI：十代 harness 自我演进">
             <Icon name="sparkles" size={15} />
           </button>
+          <button
+            className="da-icon-btn"
+            onClick={() => { setEvolutionOpen(true); loadEvolution(); }}
+            title="自进化：反馈 → 提案 → 只读预检 → 人工采纳 / 回滚"
+          >
+            <Icon name="history" size={15} />
+          </button>
           <button className="da-icon-btn" onClick={() => setOpsOpen(true)} title="运维可观测 / SRE 基准">
             <Icon name="chart" size={15} />
           </button>
@@ -1506,6 +1627,25 @@ export function SqlStudio({ embedded = false }) {
           onRefresh={loadRsi}
           onStart={startRsi}
           onClose={() => setRsiOpen(false)}
+        />
+      ) : null}
+
+      {evolutionOpen ? (
+        <EvolutionModal
+          overview={evolutionOverview}
+          metrics={evolutionMetrics}
+          proposals={evolutionProposals}
+          selectedId={evolutionSelectedId}
+          setSelectedId={setEvolutionSelectedId}
+          loading={evolutionLoading}
+          busy={evolutionBusy}
+          error={evolutionError}
+          view={evolutionView}
+          pageInfo={evolutionPageInfo}
+          onChangeView={changeEvolutionView}
+          onRefresh={loadEvolution}
+          onAction={runEvolutionAction}
+          onClose={() => setEvolutionOpen(false)}
         />
       ) : null}
 
@@ -2662,7 +2802,549 @@ function RsiModal({ overview, detail, loading, running, error, onRefresh, onStar
   );
 }
 
-function Modal({ title, children, footer, onClose, wide = false }) {
+const EVOLUTION_STATUS = {
+  PENDING: '待审',
+  ACCEPTED: '已采纳',
+  PARTIAL: '部分采纳',
+  REJECTED: '已拒绝',
+  ROLLED_BACK: '已回滚',
+};
+
+const EVOLUTION_KIND = {
+  CORRECTION_CERTIFY: '纠错认证',
+  USAGE_PROMOTION: '反复使用晋升',
+};
+
+const EVOLUTION_VALIDATION = {
+  NOT_VALIDATED: '待预检',
+  PASSED: '预检通过',
+  FAILED: '预检未通过',
+};
+
+const EVOLUTION_PAGE_SIZE = 20;
+
+const EVOLUTION_FILTERS = [
+  ['ALL', '全部'],
+  ['PENDING', '待审'],
+  ['ACCEPTED', '已采纳'],
+  ['PARTIAL', '部分采纳'],
+  ['REJECTED', '已拒绝'],
+  ['ROLLED_BACK', '已回滚'],
+];
+
+const EVOLUTION_FIELDS = {
+  status: '审核状态',
+  notes: '备注 / 业务口径',
+  sqlText: 'SQL',
+  businessProblem: '业务问题',
+};
+
+const EVOLUTION_EVIDENCE = {
+  source: '信号来源',
+  feedbackId: '反馈 ID',
+  sessionId: '会话 ID',
+  rating: '用户评分',
+  reviewer: '反馈人',
+  correction: '纠正内容',
+  observedUseCount: '触发时使用次数',
+  useCount: '累计使用次数',
+  threshold: '晋升阈值',
+  lastValidationStatus: '上次验证状态',
+  previousStatus: '原审核状态',
+};
+
+function evolutionText(value) {
+  if (value === null || value === undefined || value === '') return '（空）';
+  if (typeof value === 'string') return value;
+  return JSON.stringify(value, null, 2);
+}
+
+function evolutionDuration(seconds) {
+  if (seconds === null || seconds === undefined) return '暂无样本';
+  if (seconds < 60) return `${seconds.toFixed(1)} 秒`;
+  if (seconds < 3600) return `${(seconds / 60).toFixed(1)} 分钟`;
+  if (seconds < 86400) return `${(seconds / 3600).toFixed(1)} 小时`;
+  return `${(seconds / 86400).toFixed(1)} 天`;
+}
+
+function EvolutionModal({
+  overview, metrics, proposals, selectedId, setSelectedId, loading, busy, error, view, pageInfo,
+  onChangeView, onRefresh, onAction, onClose,
+}) {
+  const [selectedHunks, setSelectedHunks] = React.useState([]);
+  const [note, setNote] = React.useState('');
+  const [queryDraft, setQueryDraft] = React.useState(view.q || '');
+  const [metricsOpen, setMetricsOpen] = React.useState(false);
+  const selected = proposals.find((item) => item.id === selectedId) || null;
+  const filter = view.status || 'ALL';
+  const kind = view.kind || '';
+
+  React.useEffect(() => {
+    setSelectedHunks(selected?.hunks?.map((hunk) => hunk.id) || []);
+  }, [selectedId, selected?.validationFreshness?.state, selected?.updatedAt]);
+
+  React.useEffect(() => {
+    setNote('');
+  }, [selectedId, selected?.status]);
+
+  React.useEffect(() => {
+    setQueryDraft(view.q || '');
+  }, [view.q]);
+
+  function countFor(status) {
+    const counts = {
+      ALL: overview.total,
+      PENDING: overview.pending,
+      ACCEPTED: overview.accepted,
+      PARTIAL: overview.partiallyAccepted,
+      REJECTED: overview.rejected,
+      ROLLED_BACK: overview.rolledBack,
+    };
+    return counts[status] ?? 0;
+  }
+
+  function chooseFilter(next) {
+    if (next === filter) return;
+    onChangeView({ status: next });
+  }
+
+  function submitSearch(event) {
+    event.preventDefault();
+    onChangeView({ q: queryDraft.trim() });
+  }
+
+  function toggleHunk(id) {
+    setSelectedHunks((current) => (current.includes(id) ? current.filter((item) => item !== id) : [...current, id]));
+  }
+
+  const visible = proposals;
+  const isPending = selected?.status === 'PENDING';
+  const isValidated = selected?.validationStatus === 'PASSED';
+  const freshness = selected?.validationFreshness || null;
+  const isFresh = Boolean(freshness?.current);
+  const isApplied = Boolean(selected && ['ACCEPTED', 'PARTIAL'].includes(selected.status));
+  const checkable = Boolean(isPending && isValidated && isFresh);
+  const hunks = selected?.hunks || [];
+  const validationAttempts = selected?.validationAttempts || [];
+  const passedAttemptCount = validationAttempts.filter((attempt) => attempt.outcome === 'PASSED').length;
+  const failedAttemptCount = validationAttempts.length - passedAttemptCount;
+  const evidenceEntries = Object.entries(selected?.evidence || {}).filter(
+    ([, value]) => value !== null && value !== undefined && value !== '',
+  );
+  const busyLabel = busy ? '处理中…' : '';
+  const pendingDecision = Boolean(isPending || isApplied);
+  const validationTone = !isPending ? '' : isValidated ? (isFresh ? 'ok' : 'stale') : selected?.validationStatus === 'FAILED' ? 'bad' : '';
+  const showFreshness = Boolean(isPending && freshness);
+
+  return (
+    <Modal
+      title="自进化治理 · 反馈驱动的受控演化"
+      onClose={onClose}
+      xwide
+      footer={(
+        <button className="da-btn ghost" onClick={onRefresh} disabled={loading || Boolean(busy)}>
+          <Icon name="refresh" size={11} className={loading ? 'da-spin' : ''} /> 刷新提案
+        </button>
+      )}
+    >
+      {error ? <div className="da-error-box">{error}</div> : null}
+      {loading && !overview ? (
+        <div className="da-tree-empty">
+          <Icon name="refresh" size={14} className="da-spin" /> 正在读取自进化提案…
+        </div>
+      ) : !overview ? (
+        <div className="da-hint">暂时无法读取自进化概览，请点击“刷新提案”重试。</div>
+      ) : (
+        <>
+          <div className="da-evo-intro">
+            反馈纠错与高复用查询只会生成提案，不会自动改写知识。先执行只读 SQL 预检，再由管理员逐补丁采纳；每次应用与回滚都保留修订记录。
+          </div>
+          <div className="da-evo-stats">
+            <div className="da-evo-stat"><span>待人工审阅</span><strong>{overview.pending}</strong><small>共 {overview.total} 条提案</small></div>
+            <div className="da-evo-stat"><span>已采纳</span><strong>{overview.accepted}</strong><small>部分采纳 {overview.partiallyAccepted}</small></div>
+            <div className="da-evo-stat"><span>已驳回</span><strong>{overview.rejected}</strong><small>已回滚 {overview.rolledBack}</small></div>
+            <div className="da-evo-stat"><span>预检仍有效</span><strong>{overview.validatedPassed}</strong><small>已失效 {overview.staleValidations} · 失败 {overview.validatedFailed}</small></div>
+            <div className="da-evo-stat"><span>待预检</span><strong>{overview.awaitingValidation}</strong><small>只读 SQL 预检后才可采纳</small></div>
+          </div>
+          <div className="da-evo-kind-line">
+            <span>纠错认证 <strong>{overview.byKind?.CORRECTION_CERTIFY || 0}</strong></span>
+            <span>反复使用晋升 <strong>{overview.byKind?.USAGE_PROMOTION || 0}</strong></span>
+            <span className="da-evo-kind-note">预检绑定目标完整快照；目标改动后旧预检立即失效，补丁基线不再匹配时只能恢复基线或驳回重提。</span>
+          </div>
+          <div className="da-evo-analytics">
+            <button
+              type="button"
+              className="da-evo-analytics-toggle"
+              aria-expanded={metricsOpen}
+              onClick={() => setMetricsOpen((open) => !open)}
+            >
+              <Icon name="chart" size={11} /> {metricsOpen ? '收起治理指标' : '查看治理指标'}
+              <span>采纳率 · 审阅时效 · 回滚率 · 近 14 天趋势</span>
+            </button>
+            {metricsOpen && metrics ? (
+              <div className="da-evo-analytics-body">
+                <div className="da-evo-kpis">
+                  <div><span>审阅采纳率</span><strong>{(metrics.acceptanceRate * 100).toFixed(1)}%</strong><small>已决策 {metrics.accepted + metrics.partiallyAccepted + metrics.rejected} 条</small></div>
+                  <div><span>平均审阅耗时</span><strong>{evolutionDuration(metrics.avgTimeToDecisionSeconds)}</strong><small>首次提交至人工决定</small></div>
+                  <div><span>回滚率</span><strong>{(metrics.rollbackRate * 100).toFixed(1)}%</strong><small>累计回滚 {metrics.rolledBack} 条</small></div>
+                  <div><span>待审超 24h</span><strong>{metrics.pendingOver24h}</strong><small>当前待审 {metrics.pending} 条</small></div>
+                </div>
+                <div className="da-evo-trend">
+                  <div className="da-evo-trend-head">
+                    <span>近 14 天治理动作（UTC）</span>
+                    <span className="da-evo-trend-legend"><i className="created" />新建 <i className="approved" />批准 <i className="rejected" />驳回 <i className="rolled" />回滚</span>
+                  </div>
+                  <div className="da-evo-trend-bars" role="img" aria-label="近 14 天新建、批准、驳回与回滚数量">
+                    {metrics.trend.map((day) => {
+                      const peak = Math.max(1, ...metrics.trend.map((item) => Math.max(item.created, item.approved, item.rejected, item.rolledBack)));
+                      const title = `${day.date}：新建 ${day.created} · 批准 ${day.approved} · 驳回 ${day.rejected} · 回滚 ${day.rolledBack}`;
+                      return (
+                        <div className="da-evo-trend-day" key={day.date} title={title} aria-label={title}>
+                          <span className="created" style={{ height: `${(day.created / peak) * 100}%` }} />
+                          <span className="approved" style={{ height: `${(day.approved / peak) * 100}%` }} />
+                          <span className="rejected" style={{ height: `${(day.rejected / peak) * 100}%` }} />
+                          <span className="rolled" style={{ height: `${(day.rolledBack / peak) * 100}%` }} />
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="da-evo-trend-note">批准含后续被回滚的采纳动作，回滚单列；采纳率只统计最终采纳与驳回，不含待审。无动作日期保留空柱。</div>
+                </div>
+              </div>
+            ) : null}
+          </div>
+          <div className="da-evo-filters">
+            {EVOLUTION_FILTERS.map(([value, label]) => (
+              <button
+                key={value}
+                className={`da-evo-filter ${filter === value ? 'active' : ''}`}
+                onClick={() => chooseFilter(value)}
+              >
+                {label} <span>{countFor(value)}</span>
+              </button>
+            ))}
+            <form className="da-evo-search" onSubmit={submitSearch}>
+              <select
+                className="da-select da-evo-select"
+                aria-label="按信号类型筛选"
+                value={kind}
+                onChange={(event) => onChangeView({ kind: event.target.value })}
+                disabled={Boolean(busy)}
+              >
+                <option value="">全部信号</option>
+                <option value="CORRECTION_CERTIFY">纠错认证</option>
+                <option value="USAGE_PROMOTION">反复使用晋升</option>
+              </select>
+              <input
+                className="da-input da-evo-query"
+                aria-label="搜索演进提案"
+                value={queryDraft}
+                onChange={(event) => setQueryDraft(event.target.value)}
+                placeholder="搜索标题、目标、证据…"
+                maxLength={120}
+              />
+              <button className="da-btn small ghost" type="submit" disabled={Boolean(busy)}>
+                <Icon name="search" size={11} /> 搜索
+              </button>
+              {view.q || kind ? (
+                <button
+                  className="da-btn small ghost"
+                  type="button"
+                  disabled={Boolean(busy)}
+                  onClick={() => { setQueryDraft(''); onChangeView({ kind: '', q: '' }); }}
+                >
+                  清除筛选
+                </button>
+              ) : null}
+            </form>
+          </div>
+          <div className="da-evo-layout">
+            <div className="da-evo-left">
+            <div className={`da-evo-list ${loading ? 'is-loading' : ''}`}>
+              {visible.length ? visible.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`da-evo-item ${item.id === selectedId ? 'active' : ''}`}
+                  onClick={() => setSelectedId(item.id)}
+                >
+                  <span className="da-evo-item-top">
+                    <span className={`da-evo-pill status-${item.status.toLowerCase()}`}>
+                      {EVOLUTION_STATUS[item.status] || item.status}
+                    </span>
+                    <span className="da-evo-item-kind">{EVOLUTION_KIND[item.kind] || item.kind}</span>
+                  </span>
+                  <span className="da-evo-item-title">{item.title}</span>
+                  <span className="da-evo-item-meta">
+                    <span>{item.occurrences > 1 ? `×${item.occurrences} 次信号` : '单次信号'}</span>
+                    <span>{formatTime(item.updatedAt)}</span>
+                  </span>
+                </button>
+              )) : (
+                <div className="da-hint">
+                  {loading
+                    ? '正在加载提案…'
+                    : view.q || kind || filter !== 'ALL'
+                      ? '当前筛选条件下暂无提案，可清除筛选或切换状态。'
+                      : '暂无提案。用户纠错反馈，或草稿查询被反复选用达到阈值后，会在这里出现待审提案。'}
+                </div>
+              )}
+            </div>
+            {pageInfo && pageInfo.totalPages > 1 ? (
+              <div className="da-evo-pager">
+                <button
+                  className="da-btn small ghost"
+                  disabled={Boolean(busy) || loading || pageInfo.first}
+                  onClick={() => onChangeView({ page: Math.max(0, pageInfo.page - 1) })}
+                >
+                  上一页
+                </button>
+                <span>第 {pageInfo.page + 1} / {pageInfo.totalPages} 页</span>
+                <button
+                  className="da-btn small ghost"
+                  disabled={Boolean(busy) || loading || pageInfo.last}
+                  onClick={() => onChangeView({ page: pageInfo.page + 1 })}
+                >
+                  下一页
+                </button>
+              </div>
+            ) : null}
+            </div>
+            <div className="da-evo-detail">
+              {!selected ? (
+                <div className="da-tree-empty"><Icon name="info" size={14} /> 从左侧选择一条提案查看证据与字段补丁。</div>
+              ) : (
+                <>
+                  <div className="da-evo-detail-head">
+                    <div>
+                      <div className="da-evo-detail-title">{selected.title}</div>
+                      <div className="da-evo-detail-sub">
+                        {EVOLUTION_KIND[selected.kind] || selected.kind} · 目标 {selected.targetType}
+                        <code>{selected.targetId ? String(selected.targetId).slice(0, 8) : '—'}</code>
+                        {selected.occurrences > 1 ? <span>累计 {selected.occurrences} 次信号</span> : null}
+                      </div>
+                    </div>
+                    <span className={`da-evo-pill status-${selected.status.toLowerCase()}`}>
+                      {EVOLUTION_STATUS[selected.status] || selected.status}
+                    </span>
+                  </div>
+                  <div className="da-evo-rationale">{selected.rationale}</div>
+
+                  <div className={`da-evo-validation ${validationTone}`}>
+                    <div className="da-evo-validation-main">
+                      <Icon name={validationTone === 'ok' ? 'check' : validationTone === 'warn' ? 'warning' : validationTone ? 'warning' : 'info'} size={14} />
+                      <div>
+                        <strong>
+                          {showFreshness && freshness.state === 'STALE' ? '预检已失效 · 需重新预检'
+                            : showFreshness && isFresh ? '只读预检有效'
+                              : EVOLUTION_VALIDATION[selected.validationStatus] || selected.validationStatus}
+                        </strong>
+                        <span>
+                          {showFreshness
+                            ? isValidated
+                              ? `${freshness.message}${selected.validationMessage ? `。上次结果：${selected.validationMessage}` : ''}`
+                              : freshness.message || '尚未预检。预检只读取数据源，并校验当前 SQL 是否仍可执行。'
+                            : selected.validationMessage || (isValidated
+                              ? (isApplied ? '采纳前已完成只读预检；目标已由本次人工修订更新。' : '该提案已有历史预检记录。')
+                              : '尚未预检。')}
+                        </span>
+                      </div>
+                    </div>
+                    {isPending ? (
+                      <button
+                        className={`da-btn small ${isFresh ? 'ghost' : 'primary'}`}
+                        onClick={() => onAction(selected.id, 'validate')}
+                        disabled={Boolean(busy)}
+                      >
+                        <Icon name="refresh" size={11} className={busy === 'validate' ? 'da-spin' : ''} />
+                        {busy === 'validate' ? '预检中…' : isValidated ? '重新预检' : '只读预检'}
+                      </button>
+                    ) : null}
+                  </div>
+
+                  {validationAttempts.length ? (
+                    <>
+                      <div className="da-evo-ledger-head">
+                        <div className="da-kb-section-label">预检记录 · {validationAttempts.length} 次</div>
+                        <small>通过 {passedAttemptCount} · 未通过 {failedAttemptCount} · 最新在前</small>
+                      </div>
+                      <div className="da-evo-ledger" role="list" aria-label="只读预检历史">
+                        {validationAttempts.slice().reverse().map((attempt) => {
+                          const attemptPassed = attempt.outcome === 'PASSED';
+                          const changedFields = attempt.changedFields || [];
+                          return (
+                            <div className={`da-evo-attempt ${attemptPassed ? 'passed' : 'failed'}`} key={attempt.id} role="listitem">
+                              <span className="da-evo-attempt-badge">#{attempt.attemptNumber} · {attemptPassed ? '通过' : '未通过'}</span>
+                              <div className="da-evo-attempt-body">
+                                <div className="da-evo-attempt-message">{attempt.message || (attemptPassed ? '只读预检通过' : '只读预检未通过')}</div>
+                                <small>
+                                  {attempt.actor || 'system'} · {formatTime(attempt.createdAt)}
+                                  {attempt.rowCount !== null && attempt.rowCount !== undefined ? ` · rows=${attempt.rowCount}` : ''}
+                                  {attempt.elapsedMs !== null && attempt.elapsedMs !== undefined ? ` · elapsedMs=${attempt.elapsedMs}` : ''}
+                                </small>
+                                {changedFields.length ? (
+                                  <div className="da-evo-attempt-drift">变更字段 <code>{changedFields.join('、')}</code></div>
+                                ) : null}
+                                {attempt.sqlText ? (
+                                  <details className="da-evo-attempt-sql">
+                                    <summary>本次执行 SQL</summary>
+                                    <pre>{attempt.sqlText}</pre>
+                                  </details>
+                                ) : null}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </>
+                  ) : null}
+
+                  {evidenceEntries.length ? (
+                    <>
+                      <div className="da-kb-section-label">触发证据</div>
+                      <div className="da-evo-evidence">
+                        {evidenceEntries.map(([key, value]) => (
+                          <div className="da-evo-evidence-row" key={key}>
+                            <span>{EVOLUTION_EVIDENCE[key] || key}</span>
+                            <code>
+                              {key === 'source' && value === 'USER_FEEDBACK' ? '用户纠错反馈'
+                                : key === 'source' && value === 'USAGE_REUSE' ? '查询被反复选用'
+                                  : evolutionText(value)}
+                            </code>
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  ) : null}
+
+                  <div className="da-kb-section-label">字段补丁 · {hunks.length}</div>
+                  {hunks.map((hunk, index) => {
+                    const checked = selectedHunks.includes(hunk.id);
+                    return (
+                      <div className={`da-evo-hunk ${checked && checkable ? 'selected' : ''}`} key={hunk.id}>
+                        <div className="da-evo-hunk-head">
+                          {checkable ? (
+                            <label className="da-evo-hunk-check">
+                              <input type="checkbox" checked={checked} onChange={() => toggleHunk(hunk.id)} />
+                              采纳此补丁
+                            </label>
+                          ) : <span className="da-evo-hunk-index">补丁 {index + 1}</span>}
+                          <span className="da-evo-field">
+                            {EVOLUTION_FIELDS[hunk.field] || hunk.field} <code>{hunk.id}</code>
+                          </span>
+                        </div>
+                        {hunk.reason ? <div className="da-evo-hunk-reason">{hunk.reason}</div> : null}
+                        <div className="da-evo-diff">
+                          <div className="da-evo-diff-side before">
+                            <span className="da-evo-diff-label">变更前</span>
+                            <pre>{evolutionText(hunk.before)}</pre>
+                          </div>
+                          <div className="da-evo-diff-side after">
+                            <span className="da-evo-diff-label">变更后</span>
+                            <pre>{evolutionText(hunk.after)}</pre>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {pendingDecision ? (
+                    <div className="da-evo-decision">
+                      <div className="da-evo-decision-head">
+                        <div className="da-kb-section-label">人工决策</div>
+                        <span>
+                          {isPending
+                            ? isFresh
+                              ? '勾选要应用的补丁；未选中的字段保持原值。'
+                              : isValidated
+                                ? '目标在预检后已变化，旧预检失效；若补丁基线不再匹配则无法采纳，请恢复基线内容，或填写原因驳回后重新提交反馈。'
+                                : '预检通过后才可采纳；仍可填写原因后驳回。'
+                            : '回滚会校验字段是否仍等于采纳后的值；若之后被修改则拒绝覆盖。'}
+                        </span>
+                      </div>
+                      <textarea
+                        className="da-textarea da-evo-note"
+                        value={note}
+                        onChange={(event) => setNote(event.target.value)}
+                        placeholder={isPending ? '审阅说明（驳回必填；采纳可选）' : '回滚说明（可选），例如：发现该纠正导致回答回归'}
+                        maxLength={1000}
+                        disabled={Boolean(busy)}
+                      />
+                      <div className="da-evo-actions">
+                        {isPending && isValidated ? (
+                          <button
+                            className="da-btn small primary"
+                            disabled={Boolean(busy) || !isFresh || selectedHunks.length === 0}
+                            onClick={() => onAction(selected.id, 'accept', { hunkIds: selectedHunks, note: note.trim() })}
+                          >
+                            <Icon name="check" size={11} className={busy === 'accept' ? 'da-spin' : ''} />
+                            {busy === 'accept' ? '应用中…' : !isFresh
+                              ? '预检已失效，需重新预检'
+                              : selectedHunks.length === hunks.length
+                                ? '采纳并应用' : `采纳所选 ${selectedHunks.length}/${hunks.length}`}
+                          </button>
+                        ) : null}
+                        {isPending ? (
+                          <button
+                            className="da-btn small danger"
+                            disabled={Boolean(busy) || !note.trim()}
+                            title={!note.trim() ? '驳回必须填写原因' : ''}
+                            onClick={() => onAction(selected.id, 'reject', { note: note.trim() })}
+                          >
+                            <Icon name="close" size={11} /> {busy === 'reject' ? '驳回中…' : '驳回提案'}
+                          </button>
+                        ) : null}
+                        {isApplied ? (
+                          <button
+                            className="da-btn small danger"
+                            disabled={Boolean(busy)}
+                            onClick={() => onAction(selected.id, 'rollback', { note: note.trim() })}
+                          >
+                            <Icon name="history" size={11} /> {busy === 'rollback' ? '回滚中…' : '回滚到采纳前'}
+                          </button>
+                        ) : null}
+                        {busy ? <span className="da-evo-busy">{busyLabel}</span> : null}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {selected.decidedBy || selected.resolutionNote || selected.decidedAt ? (
+                    <div className="da-evo-resolution">
+                      <div><span>处理人</span><strong>{selected.decidedBy || '—'}</strong></div>
+                      <div><span>处理时间</span><strong>{selected.decidedAt ? formatTime(selected.decidedAt) : '—'}</strong></div>
+                      {selected.resolutionNote ? <p>{selected.resolutionNote}</p> : null}
+                    </div>
+                  ) : null}
+
+                  <div className="da-kb-section-label">修订历史 · {selected.revisions?.length || 0}</div>
+                  {(selected.revisions || []).length ? (
+                    <div className="da-evo-revisions">
+                      {selected.revisions.slice().reverse().map((revision) => (
+                        <div className="da-evo-revision" key={revision.id}>
+                          <span className={`da-evo-rev-action ${revision.action === 'ROLLBACK' ? 'rollback' : ''}`}>
+                            {revision.action === 'ROLLBACK' ? '回滚' : revision.action === 'APPLY' ? '应用' : revision.action} #{revision.revisionNumber}
+                          </span>
+                          <div>
+                            <div>{revision.summary}</div>
+                            <small>{revision.actor} · {formatTime(revision.createdAt)}</small>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="da-hint">尚无修订。提案只有在管理员采纳后才会产生 APPLY 修订；回滚会追加 ROLLBACK 修订。</div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </>
+      )}
+    </Modal>
+  );
+}
+
+function Modal({ title, children, footer, onClose, wide = false, xwide = false }) {
   React.useEffect(() => {
     function handleKey(event) {
       if (event.key === 'Escape') onClose();
@@ -2673,7 +3355,7 @@ function Modal({ title, children, footer, onClose, wide = false }) {
 
   return (
     <div className="da-overlay" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <div className={`da-modal ${wide ? 'wide' : ''}`} role="dialog" aria-modal="true" aria-label={title}>
+      <div className={`da-modal ${wide ? 'wide' : ''} ${xwide ? 'xwide' : ''}`} role="dialog" aria-modal="true" aria-label={title}>
         <div className="da-modal-head">
           <div className="da-modal-title">{title}</div>
           <button className="da-icon-btn" onClick={onClose} title="关闭"><Icon name="close" size={14} /></button>

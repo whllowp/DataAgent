@@ -121,6 +121,17 @@ public class ApiTokenFilter extends OncePerRequestFilter {
         if (path.startsWith("/api/etl/lineage/rebuild") && "POST".equalsIgnoreCase(method)) {
             return principal.isAdmin();
         }
+        if (path.startsWith("/api/evolution/")) {
+            if ("GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method)) {
+                return true;
+            }
+            // Read-only preflight may be run by any executor; state-changing
+            // decisions (accept / reject / rollback) stay with admins.
+            if (path.endsWith("/validate") && "POST".equalsIgnoreCase(method)) {
+                return principal.canExecute();
+            }
+            return principal.isAdmin();
+        }
         if ("GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method)) {
             return true;
         }

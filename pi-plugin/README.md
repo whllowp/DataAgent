@@ -4,7 +4,7 @@ DataAgent 的 **Pi 插件**——对应 DSH 里的 `@local/dataagent-dsh` 插件
 
 ## 做什么
 
-1. **MCP 工具面**：注册 MCP stdio 服务 `dataagent`，把 `mcp-server/server.js` 的 71 个工具接入 Pi（NL2SQL、SQL 执行/优化/改写、知识库、语义层/本体、血缘、RSI 演进、查询治理、数据导出、决策模型等）。
+1. **MCP 工具面**：注册 MCP stdio 服务 `dataagent`，把 `mcp-server/server.js` 的 77 个工具接入 Pi（NL2SQL、SQL 执行/优化/改写、知识库、语义层/本体、血缘、RSI 演进、查询治理、受控自进化治理、数据导出、决策模型等）。
 2. **端云观测**：会话启动后每 20s 探测 `health / ops / audit / rsi`，按 DSH `observability.js` 同一套规则做 RCA，把状态写进 footer（`DA 正常 42ms`），异常时发一条通知。
 3. **原生工具**（不依赖 MCP 连接也能用）：`dataagent_health`、`dataagent_diagnose`、`dataagent_audit_overview`、`dataagent_rsi_overview`。
 4. **命令**：`/dataagent health|diag [--json]|studio|tools|pet [on|off]|help`。
@@ -53,7 +53,7 @@ CLI flag：
 
 ### 工具暴露（exposure）
 
-默认 `codemode`（对齐 pi-mcp 对通用 MCP 服务的建议）：工具可被 codemode 脚本调用、可经 `tool_search` 发现，但不会把 71 个全部直接声明给模型。
+默认 `codemode`（对齐 pi-mcp 对通用 MCP 服务的建议）：工具可被 codemode 脚本调用、可经 `tool_search` 发现，但不会把 77 个全部直接声明给模型。
 
 - 让模型直接看到：启动前设 `DATAAGENT_MCP_EXPOSURE=direct`（工具名即 `mcp__dataagent__*`）。
 - 也可在 `extensions/index.ts` 里用 `toolExposure` 只直出少量高频工具（`execute_sql` / `sql_optimize` / `search_knowledge`），其余走 codemode。
@@ -75,7 +75,7 @@ RCA 规则与 DSH 一致，按优先级：`CLOUD_UNREACHABLE` → `CLOUD_LATENCY
 ## 验证
 
 ```bash
-# 1) MCP server 端到端：stdio 握手 + 71 tools + tools/call 实查（数据源/执行 SQL/10 轮优化）
+# 1) MCP server 端到端：stdio 握手 + 77 tools + tools/call 实查（数据源/执行 SQL/10 轮优化）
 node verify-mcp.mjs
 
 # 2) 插件全链路（不需要 LLM）：用 pi 自带 jiti 加载真实扩展，34 项断言
@@ -100,4 +100,4 @@ pi --no-session --thinking off --tools dataagent_health -p \
 
 - Pi 是终端 UI：没有 DSH 的浏览器侧 `client.js` 面板、可拖拽 PNG 宠物和浏览器 fetch 拦截；对应能力以命令、footer、ASCII 宠物和 Pi 工具事件近似替代。
 - `/dataagent` 命令在 `pi -p`（print）模式下无 UI 输出；非交互场景请直接让模型调用 `dataagent_*` 工具。
-- `direct` 暴露会把 71 个 MCP 工具全部声明给模型，注意上下文成本。
+- `direct` 暴露会把 77 个 MCP 工具全部声明给模型，注意上下文成本。

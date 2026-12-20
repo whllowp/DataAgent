@@ -39,6 +39,7 @@ import com.dataagent.service.QueryResultCache;
 import com.dataagent.service.RsiService;
 import com.dataagent.service.SemanticService;
 import com.dataagent.service.SemanticSyncService;
+import com.dataagent.service.SelfEvolutionService;
 import com.dataagent.service.SqlAssetService;
 import com.dataagent.service.SqlOptimizationLabService;
 import com.dataagent.service.QueryConcurrencyLimiter;
@@ -55,6 +56,7 @@ import com.dataagent.web.dto.DolphinSchedulerDtos;
 import com.dataagent.web.dto.EtlDtos;
 import com.dataagent.web.dto.ExportDtos;
 import com.dataagent.web.dto.FeedbackDtos;
+import com.dataagent.web.dto.EvolutionDtos;
 import com.dataagent.web.dto.HistoryDtos;
 import com.dataagent.web.dto.MemoryCandidateDtos;
 import com.dataagent.web.dto.MemoryDtos;
@@ -80,6 +82,7 @@ import java.nio.charset.StandardCharsets;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -146,6 +149,8 @@ class DataAgentIntegrationTest {
     private MemoryCandidateService memoryCandidates;
     @Autowired
     private FeedbackService feedbacks;
+    @Autowired
+    private SelfEvolutionService evolution;
     @Autowired
     private QueryResultCache queryCache;
     @Autowired
@@ -383,7 +388,7 @@ class DataAgentIntegrationTest {
                 "feedback-session", "按城市统计 GMV", "SELECT city FROM sales_orders",
                 "SELECT city, SUM(amount) FROM sales_orders GROUP BY city",
                 "按城市统计 GMV 时必须过滤 PAID", 5, "用户纠错",
-                demo.getId(), null, null, "销售", "tester"));
+                demo.getId(), null, null, "销售", "tester", null));
         assertNotNull(result.memory());
         assertNotNull(result.verifiedQuery());
         assertEquals("DRAFT", result.verifiedQuery().status());
@@ -988,5 +993,767 @@ class DataAgentIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.provider").value("local"))
                 .andExpect(jsonPath("$.enabled").value(false));
+    }
+
+    @Test
+    void governedEvolutionFeedbackLifecycleRequiresPreflightAndAdminThenRollsBack() throws Exception {
+        FeedbackDtos.Result result = feedbacks.submit(new FeedbackDtos.Request(
+                "evolution-session", "按城市统计 GMV（支付成功）", "SELECT city FROM sales_orders",
+                "SELECT c.city, SUM(o.amount) AS gmv FROM sales_orders o JOIN customers c "
+                        + "ON c.id = o.customer_id WHERE o.status = 'PAID' GROUP BY c.city ORDER BY gmv DESC",
+                "按城市统计 GMV 必须只算 PAID 并关联客户城市", 5, null,
+                demo.getId(), null, null, "销售", "tester", null));
+        java.util.UUID proposalId = result.evolutionProposalId();
+        java.util.UUID queryId = result.verifiedQuery().id();
+        assertNotNull(proposalId);
+        assertNotNull(queryId);
+        assertNotNull(result.feedback().id());
+
+        EvolutionDtos.ProposalView staged = evolution.get(proposalId);
+        assertEquals(SelfEvolutionService.CORRECTION_CERTIFY, staged.kind());
+        assertEquals("PENDING", staged.status());
+        assertEquals("NOT_VALIDATED", staged.validationStatus());
+        assertTrue(staged.hunks().stream().anyMatch(h -> h.field().equals("status")
+                && "DRAFT".equals(h.before()) && "VERIFIED".equals(h.after())));
+        assertTrue(staged.hunks().stream().anyMatch(h -> h.field().equals("notes")));
+        assertEquals(result.feedback().id().toString(), String.valueOf(staged.evidence().get("feedbackId")));
+        // A draft is a proposal, not execution context for the Agent.
+        assertTrue(verifiedQueries.context("按城市统计 GMV", java.util.Set.of(), java.util.Set.of()).stream()
+                .noneMatch(q -> q.id().equals(queryId)));
+
+        ApiKeyDtos.Created reader = apiKeys.create(new ApiKeyDtos.CreateRequest(
+                "evolution-reader", "READ", "default", null, java.util.List.of(demo.getId())));
+        ApiKeyDtos.Created executor = apiKeys.create(new ApiKeyDtos.CreateRequest(
+                "evolution-executor", "EXECUTE", "default", null, java.util.List.of(demo.getId())));
+
+        mockMvc.perform(post("/api/evolution/proposals/" + proposalId + "/validate")
+                        .header("X-API-Key", reader.key()))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(post("/api/evolution/proposals/" + proposalId + "/accept")
+                        .header("X-API-Key", "test-token")
+                        .contentType("application/json").content("{}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("EVOLUTION_NOT_VALIDATED"));
+        mockMvc.perform(post("/api/evolution/proposals/" + proposalId + "/validate")
+                        .header("X-API-Key", executor.key()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.validationStatus").value("PASSED"))
+                .andExpect(jsonPath("$.validationMessage").value(org.hamcrest.Matchers.containsString("rows=")));
+        mockMvc.perform(post("/api/evolution/proposals/" + proposalId + "/accept")
+                        .header("X-API-Key", executor.key())
+                        .contentType("application/json").content("{\"reviewer\":\"executor\"}"))
+                .andExpect(status().isForbidden());
+        assertEquals("DRAFT", verifiedQueries.get(queryId).status());
+
+        mockMvc.perform(post("/api/evolution/proposals/" + proposalId + "/accept")
+                        .header("X-API-Key", "test-token")
+                        .contentType("application/json")
+                        .content("{\"note\":\"预检通过后由管理员批准\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("ACCEPTED"))
+                .andExpect(jsonPath("$.decidedBy").value("demo"))
+                .andExpect(jsonPath("$.revisions.length()").value(1))
+                .andExpect(jsonPath("$.revisions[0].revisionNumber").value(1))
+                .andExpect(jsonPath("$.revisions[0].action").value("APPLY"))
+                .andExpect(jsonPath("$.revisions[0].hunks.length()").value(staged.hunks().size()))
+                .andExpect(jsonPath("$.revisions[0].beforeState").value(org.hamcrest.Matchers.containsString("DRAFT")))
+                .andExpect(jsonPath("$.revisions[0].afterState").value(org.hamcrest.Matchers.containsString("VERIFIED")));
+        VerifiedQueryDtos.View promoted = verifiedQueries.get(queryId);
+        assertEquals("VERIFIED", promoted.status());
+        assertTrue(promoted.notes().contains("feedback=" + result.feedback().id()));
+        assertTrue(promoted.notes().contains("按城市统计 GMV 必须只算 PAID"));
+        assertTrue(verifiedQueries.context("按城市统计 GMV", java.util.Set.of(), java.util.Set.of()).stream()
+                .anyMatch(q -> q.id().equals(queryId)));
+
+        // A decided proposal cannot be re-applied; rollback is the explicit path back.
+        mockMvc.perform(post("/api/evolution/proposals/" + proposalId + "/accept")
+                        .header("X-API-Key", "test-token").contentType("application/json").content("{}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("INVALID_EVOLUTION_STATE"));
+        mockMvc.perform(post("/api/evolution/proposals/" + proposalId + "/rollback")
+                        .header("X-API-Key", "test-token")
+                        .contentType("application/json")
+                        .content("{\"note\":\"口径需要再确认\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("ROLLED_BACK"))
+                .andExpect(jsonPath("$.revisions.length()").value(2))
+                .andExpect(jsonPath("$.revisions[1].revisionNumber").value(2))
+                .andExpect(jsonPath("$.revisions[1].action").value("ROLLBACK"));
+        VerifiedQueryDtos.View restored = verifiedQueries.get(queryId);
+        assertEquals("DRAFT", restored.status());
+        assertEquals(result.verifiedQuery().notes(), restored.notes());
+        assertTrue(verifiedQueries.context("按城市统计 GMV", java.util.Set.of(), java.util.Set.of()).stream()
+                .noneMatch(q -> q.id().equals(queryId)));
+        assertFalse(evolution.overview().byKind().isEmpty());
+        assertTrue(evolution.overview().accepted() >= 1);
+        assertTrue(evolution.overview().rolledBack() >= 1);
+    }
+
+    @Test
+    void evolutionRefusesStaleSqlAfterValidation() throws Exception {
+        String corrected = "SELECT city, SUM(amount) AS gmv FROM sales_orders o JOIN customers c "
+                + "ON c.id = o.customer_id WHERE status = 'PAID' GROUP BY city";
+        FeedbackDtos.Result result = feedbacks.submit(new FeedbackDtos.Request(
+                "stale-session", "各城市 GMV", "SELECT city FROM sales_orders", corrected,
+                "GMV 只看 PAID", 4, "待批准", demo.getId(), null, null, "销售", "tester", null));
+        java.util.UUID proposalId = result.evolutionProposalId();
+        java.util.UUID queryId = result.verifiedQuery().id();
+        EvolutionDtos.ProposalView validated = evolution.validate(proposalId);
+        assertEquals("PASSED", validated.validationStatus(), validated.validationMessage());
+
+        verifiedQueries.update(queryId, new VerifiedQueryDtos.Request(
+                "各城市 GMV", corrected + " ORDER BY gmv DESC", demo.getId(), null, null,
+                "feedback,correction", "DRAFT", "tester", "待批准", null));
+        mockMvc.perform(post("/api/evolution/proposals/" + proposalId + "/accept")
+                .header("X-API-Key", "test-token")
+                .contentType("application/json").content("{}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("EVOLUTION_STALE_VALIDATION"));
+        assertEquals("DRAFT", verifiedQueries.get(queryId).status());
+        assertEquals("PENDING", evolution.get(proposalId).status());
+        assertTrue(evolution.get(proposalId).revisions().isEmpty());
+        // Re-running preflight binds the validation to the current SQL and allows the decision.
+        assertEquals("PASSED", evolution.validate(proposalId).validationStatus());
+        assertEquals("ACCEPTED", evolution.accept(proposalId,
+                new EvolutionDtos.AcceptRequest(null, "重新预检后批准")).status());
+        assertEquals("VERIFIED", verifiedQueries.get(queryId).status());
+    }
+
+    @Test
+    void evolutionRefusesPatchWhoseBaselineChangedAndAllowsPartialApply() throws Exception {
+        String corrected = "SELECT COUNT(*) AS paid_orders FROM sales_orders WHERE status = 'PAID'";
+        FeedbackDtos.Result result = feedbacks.submit(new FeedbackDtos.Request(
+                "conflict-session", "已支付订单数", "SELECT COUNT(*) FROM sales_orders", corrected,
+                "订单数只统计已支付", 5, "初始备注", demo.getId(), null, null, "销售", "tester", null));
+        java.util.UUID proposalId = result.evolutionProposalId();
+        java.util.UUID queryId = result.verifiedQuery().id();
+        assertEquals("PASSED", evolution.validate(proposalId).validationStatus());
+        verifiedQueries.update(queryId, new VerifiedQueryDtos.Request(
+                "已支付订单数", corrected, demo.getId(), null, null, "feedback,correction", "DRAFT",
+                "tester", "人工刚刚改过的备注", null));
+        mockMvc.perform(post("/api/evolution/proposals/" + proposalId + "/accept")
+                .header("X-API-Key", "test-token")
+                .contentType("application/json").content("{}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("EVOLUTION_STALE_VALIDATION"));
+        // Re-running preflight detects that the notes hunk no longer applies to
+        // the edited target: the verdict is FAILED, never a misleading PASSED,
+        // and the decision cannot be accepted until the baseline is restored.
+        assertEquals("FAILED", evolution.validate(proposalId).validationStatus());
+        mockMvc.perform(post("/api/evolution/proposals/" + proposalId + "/accept")
+                        .header("X-API-Key", "test-token")
+                        .contentType("application/json").content("{}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("EVOLUTION_NOT_VALIDATED"));
+        // Whole decision is atomic: even the status hunk whose baseline was intact was not applied.
+        VerifiedQueryDtos.View unchanged = verifiedQueries.get(queryId);
+        assertEquals("DRAFT", unchanged.status());
+        assertEquals("人工刚刚改过的备注", unchanged.notes());
+        assertTrue(evolution.get(proposalId).revisions().isEmpty());
+
+        // Restore baseline and apply only the status hunk: the notes hunk stays unapplied.
+        verifiedQueries.update(queryId, new VerifiedQueryDtos.Request(
+                "已支付订单数", corrected, demo.getId(), null, null, "feedback,correction", "DRAFT",
+                "tester", "初始备注", null));
+        assertEquals("PASSED", evolution.validate(proposalId).validationStatus());
+        EvolutionDtos.ProposalView partial = evolution.accept(proposalId,
+                new EvolutionDtos.AcceptRequest(java.util.List.of("promote-status"), "仅晋级"));
+        assertEquals("PARTIAL", partial.status());
+        assertEquals(1, partial.revisions().get(0).hunks().size());
+        assertEquals("promote-status", partial.revisions().get(0).hunks().get(0).id());
+        VerifiedQueryDtos.View afterPartial = verifiedQueries.get(queryId);
+        assertEquals("VERIFIED", afterPartial.status());
+        assertEquals("初始备注", afterPartial.notes());
+        EvolutionDtos.ProposalView rolledBack = evolution.rollback(proposalId,
+                new EvolutionDtos.DecisionRequest("部分应用后回滚"));
+        assertEquals("ROLLED_BACK", rolledBack.status());
+        VerifiedQueryDtos.View restored = verifiedQueries.get(queryId);
+        assertEquals("DRAFT", restored.status());
+        assertEquals("初始备注", restored.notes());
+    }
+
+    @Test
+    void repeatedUseStagesOneUsagePromotionProposalWithoutAutoVerifying() {
+        VerifiedQueryDtos.View draft = verifiedQueries.create(new VerifiedQueryDtos.Request(
+                "按渠道统计已支付金额",
+                "SELECT channel, SUM(amount) AS paid_amount FROM sales_orders WHERE status = 'PAID' GROUP BY channel",
+                demo.getId(), null, null, "usage,test", "DRAFT", "tester", "候选复用查询", null));
+        java.util.UUID queryId = draft.id();
+        verifiedQueries.use(queryId);
+        verifiedQueries.use(queryId);
+        assertTrue(evolution.list(null).stream().noneMatch(p -> p.targetId().equals(queryId)
+                && p.kind().equals(SelfEvolutionService.USAGE_PROMOTION)));
+        assertEquals("DRAFT", verifiedQueries.get(queryId).status());
+
+        verifiedQueries.use(queryId);
+        java.util.List<EvolutionDtos.ProposalView> staged = evolution.list("PENDING").stream()
+                .filter(p -> p.targetId().equals(queryId) && p.kind().equals(SelfEvolutionService.USAGE_PROMOTION))
+                .toList();
+        assertEquals(1, staged.size());
+        assertEquals(1, staged.get(0).occurrences());
+        assertEquals("NOT_VALIDATED", staged.get(0).validationStatus());
+        assertEquals("DRAFT", verifiedQueries.get(queryId).status());
+        java.util.UUID proposalId = staged.get(0).id();
+
+        verifiedQueries.use(queryId);
+        assertEquals(2, evolution.get(proposalId).occurrences());
+        assertEquals(1, evolution.list(null).stream().filter(p -> p.targetId().equals(queryId)
+                && p.kind().equals(SelfEvolutionService.USAGE_PROMOTION)).count());
+        assertEquals("PASSED", evolution.validate(proposalId).validationStatus());
+        assertEquals("DRAFT", verifiedQueries.get(queryId).status());
+        EvolutionDtos.ProposalView accepted = evolution.accept(proposalId,
+                new EvolutionDtos.AcceptRequest(null, "复用充分且预检通过"));
+        assertEquals("ACCEPTED", accepted.status());
+        VerifiedQueryDtos.View promoted = verifiedQueries.get(queryId);
+        assertEquals("VERIFIED", promoted.status());
+        assertEquals(4, promoted.useCount());
+    }
+
+    @Test
+    void evolutionRejectsWithoutReasonAndEnforcesTenantIsolation() throws Exception {
+        FeedbackDtos.Result result = feedbacks.submit(new FeedbackDtos.Request(
+                "reject-session", "按城市看客户数", "SELECT COUNT(*) FROM customers",
+                "SELECT city, COUNT(*) FROM customers GROUP BY city", "客户数按城市分组", 3, null,
+                demo.getId(), null, null, "销售", "tester", null));
+        java.util.UUID proposalId = result.evolutionProposalId();
+        assertThrows(ApiException.class, () -> evolution.reject(proposalId,
+                new EvolutionDtos.DecisionRequest("  ")));
+        ApiKeyDtos.Created otherTenant = apiKeys.create(new ApiKeyDtos.CreateRequest(
+                "evolution-other", "ADMIN", "other", null, java.util.List.of()));
+        mockMvc.perform(get("/api/evolution/proposals/" + proposalId).header("X-API-Key", otherTenant.key()))
+                .andExpect(status().isNotFound());
+        mockMvc.perform(post("/api/evolution/proposals/" + proposalId + "/reject")
+                        .header("X-API-Key", otherTenant.key()).contentType("application/json")
+                        .content("{\"note\":\"越权\"}"))
+                .andExpect(status().isNotFound());
+        EvolutionDtos.ProposalView rejected = evolution.reject(proposalId,
+                new EvolutionDtos.DecisionRequest("口径尚未确认"));
+        assertEquals("REJECTED", rejected.status());
+        assertEquals("口径尚未确认", rejected.resolutionNote());
+        assertEquals("DRAFT", verifiedQueries.get(result.verifiedQuery().id()).status());
+        mockMvc.perform(get("/api/evolution/proposals").param("status", "REJECTED")
+                        .header("X-API-Key", "test-token"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[?(@.id == '" + proposalId + "')].status").value("REJECTED"));
+    }
+
+    // ------------------------------------------------------------------ governance hardening (round 2)
+
+    @Test
+    void evolutionAuthenticatesActorAndPreservesOriginalApprovalOnRollback() throws Exception {
+        String id = "actor-" + System.nanoTime();
+        FeedbackDtos.Result result = feedbacks.submit(correctionRequest(id, "分页检索 客户数",
+                "SELECT city, COUNT(*) AS customers FROM customers GROUP BY city", "客户按城市分组", null, null));
+        java.util.UUID proposalId = result.evolutionProposalId();
+        java.util.UUID queryId = result.verifiedQuery().id();
+        assertEquals("system", result.verifiedQuery().owner(), "direct service call attribution");
+        EvolutionDtos.ProposalView staged = evolution.get(proposalId);
+        assertEquals("system", staged.evidence().get("submittedBy"), "request reviewer is never evidence");
+
+        EvolutionDtos.ProposalView validated = evolution.validate(proposalId);
+        assertTrue(validated.validationFreshness().current());
+        assertEquals("CURRENT", validated.validationFreshness().state());
+
+        mockMvc.perform(post("/api/evolution/proposals/" + proposalId + "/accept")
+                        .header("X-API-Key", "test-token").contentType("application/json")
+                        .content("{\"reviewer\":\"spoofed-admin\",\"note\":\"Approved after reading diff\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("ACCEPTED"))
+                .andExpect(jsonPath("$.decidedBy").value("demo"))
+                .andExpect(jsonPath("$.resolutionNote").value("Approved after reading diff"));
+
+        EvolutionDtos.ProposalView accepted = evolution.get(proposalId);
+        assertNotNull(accepted.decidedAt());
+        assertEquals("demo", accepted.revisions().get(0).actor());
+
+        mockMvc.perform(post("/api/evolution/proposals/" + proposalId + "/rollback")
+                        .header("X-API-Key", "test-token").contentType("application/json")
+                        .content("{\"reviewer\":\"rollback-spoof\",\"note\":\"Regression found in review\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("ROLLED_BACK"))
+                .andExpect(jsonPath("$.decidedBy").value("demo"))
+                .andExpect(jsonPath("$.resolutionNote").value("Approved after reading diff"))
+                .andExpect(jsonPath("$.rolledBackBy").value("demo"))
+                .andExpect(jsonPath("$.rollbackNote").value("Regression found in review"))
+                .andExpect(jsonPath("$.revisions[1].action").value("ROLLBACK"))
+                .andExpect(jsonPath("$.revisions[1].actor").value("demo"));
+        EvolutionDtos.ProposalView rolled = evolution.get(proposalId);
+        assertEquals(accepted.decidedBy(), rolled.decidedBy());
+        assertEquals(accepted.decidedAt(), rolled.decidedAt());
+        assertEquals(accepted.resolutionNote(), rolled.resolutionNote());
+        assertNotNull(rolled.rolledBackAt());
+        assertEquals("DRAFT", verifiedQueries.get(queryId).status());
+    }
+
+    @Test
+    void preflightFreshnessTracksNotesOnlyMutationAndOverviewCountsItAsStale() {
+        String id = "fresh-" + System.nanoTime();
+        FeedbackDtos.Result result = feedbacks.submit(correctionRequest(id, "活跃客户地域分布",
+                "SELECT city, COUNT(*) AS customers FROM customers GROUP BY city",
+                "按城市统计客户数", "初始说明", null));
+        java.util.UUID proposalId = result.evolutionProposalId();
+        java.util.UUID queryId = result.verifiedQuery().id();
+        EvolutionDtos.Overview before = evolution.overview();
+        EvolutionDtos.ProposalView validated = evolution.validate(proposalId);
+        assertEquals("CURRENT", validated.validationFreshness().state());
+        EvolutionDtos.Overview passed = evolution.overview();
+        assertEquals(before.validatedPassed() + 1, passed.validatedPassed());
+        assertEquals(before.awaitingValidation() - 1, passed.awaitingValidation());
+
+        updateQueryNotes(queryId, "审核期间仅修改了备注");
+        EvolutionDtos.ProposalView stale = evolution.get(proposalId);
+        assertEquals("PASSED", stale.validationStatus(), "stored verdict stays auditable, not rewritten");
+        assertEquals("STALE", stale.validationFreshness().state());
+        assertFalse(stale.validationFreshness().current());
+        assertEquals(List.of("notes"), stale.validationFreshness().changedFields());
+        assertTrue(stale.validationFreshness().message().contains("notes"));
+        assertEquals("审核期间仅修改了备注", stale.target().notes());
+        ApiException refused = assertThrows(ApiException.class, () -> evolution.accept(proposalId, null));
+        assertEquals("EVOLUTION_STALE_VALIDATION", refused.getCode());
+        assertEquals("DRAFT", verifiedQueries.get(queryId).status());
+        assertEquals("PENDING", evolution.get(proposalId).status());
+        assertTrue(evolution.get(proposalId).revisions().isEmpty());
+        EvolutionDtos.Overview staleOverview = evolution.overview();
+        assertEquals(passed.validatedPassed() - 1, staleOverview.validatedPassed());
+        assertEquals(passed.staleValidations() + 1, staleOverview.staleValidations());
+
+        EvolutionDtos.ProposalView refreshed = evolution.validate(proposalId);
+        assertEquals("FAILED", refreshed.validationStatus(),
+                "re-validation must not bless a patch whose baseline hunk no longer matches the target");
+        assertEquals("FAILED", refreshed.validationFreshness().state());
+        assertTrue(refreshed.validationMessage().contains("补丁基线已变化"));
+        assertTrue(refreshed.validationMessage().contains("notes"));
+        assertTrue(refreshed.validatedAt().compareTo(validated.validatedAt()) >= 0);
+        // Preflight never rewrites the staged patch baseline or target: the
+        // notes hunk still expects the original text and refuses to clobber edits.
+        ApiException baseline = assertThrows(ApiException.class, () -> evolution.accept(proposalId,
+                new EvolutionDtos.AcceptRequest(null, "尝试直接覆盖人工备注")));
+        assertEquals("EVOLUTION_NOT_VALIDATED", baseline.getCode());
+        assertEquals("审核期间仅修改了备注", verifiedQueries.get(queryId).notes());
+        EvolutionDtos.Overview driftOverview = evolution.overview();
+        assertEquals(passed.validatedPassed() - 1, driftOverview.validatedPassed());
+        assertEquals(passed.staleValidations(), driftOverview.staleValidations());
+        assertEquals(passed.validatedFailed() + 1, driftOverview.validatedFailed());
+        // A human restores the expected baseline; that makes the previous
+        // verdict an explicit baseline drift, so a fresh read-only validation is mandatory.
+        updateQueryNotes(queryId, "初始说明");
+        assertEquals("FAILED", evolution.get(proposalId).validationFreshness().state());
+        EvolutionDtos.ProposalView revalidated = evolution.validate(proposalId);
+        assertEquals("CURRENT", revalidated.validationFreshness().state());
+        EvolutionDtos.ProposalView accepted = evolution.accept(proposalId,
+                new EvolutionDtos.AcceptRequest(null, "恢复基线并重新预检后批准"));
+        assertEquals("ACCEPTED", accepted.status());
+        // Applying the patch moves the target away from the pre-apply snapshot;
+        // that historical preflight is expected to no longer be "current".
+        assertEquals("STALE", accepted.validationFreshness().state());
+        assertTrue(verifiedQueries.get(queryId).notes().contains("feedback=" + result.feedback().id()));
+        EvolutionDtos.Overview recovered = evolution.overview();
+        assertEquals(passed.validatedPassed() - 1, recovered.validatedPassed());
+        assertEquals(passed.staleValidations() + 1, recovered.staleValidations());
+        assertEquals(passed.validatedFailed(), recovered.validatedFailed());
+    }
+
+    @Test
+    void rollbackRefusesToOverwriteNewerHumanEdits() {
+        String id = "tamper-" + System.nanoTime();
+        FeedbackDtos.Result result = feedbacks.submit(correctionRequest(id, "客户城市清单",
+                "SELECT city, COUNT(*) AS customers FROM customers GROUP BY city",
+                "客户清单按城市聚合", "初始备注", null));
+        java.util.UUID proposalId = result.evolutionProposalId();
+        java.util.UUID queryId = result.verifiedQuery().id();
+        assertEquals("PASSED", evolution.validate(proposalId).validationStatus());
+        assertEquals("ACCEPTED", evolution.accept(proposalId,
+                new EvolutionDtos.AcceptRequest(null, "首次批准")).status());
+        updateQueryNotes(queryId, "批准之后人工补充的新备注");
+
+        ApiException conflict = assertThrows(ApiException.class, () -> evolution.rollback(proposalId,
+                new EvolutionDtos.DecisionRequest("尝试自动回滚")));
+        assertEquals("EVOLUTION_ROLLBACK_CONFLICT", conflict.getCode());
+        VerifiedQueryDtos.View current = verifiedQueries.get(queryId);
+        assertEquals("VERIFIED", current.status());
+        assertEquals("批准之后人工补充的新备注", current.notes());
+        EvolutionDtos.ProposalView proposal = evolution.get(proposalId);
+        assertEquals("ACCEPTED", proposal.status());
+        assertEquals(1, proposal.revisions().size());
+        assertEquals("首次批准", proposal.resolutionNote());
+        assertEquals(null, proposal.rolledBackAt());
+    }
+
+    @Test
+    void revokedUsagePromotionNeedsAFullThresholdOfFreshReusesAfterRollbackAndReject() {
+        String id = "cooldown-" + System.nanoTime();
+        VerifiedQueryDtos.View draft = verifiedQueries.create(new VerifiedQueryDtos.Request(
+                "复用冷静期统计 " + id,
+                "SELECT status, COUNT(*) AS orders FROM sales_orders GROUP BY status",
+                demo.getId(), null, null, "usage,cooldown", "DRAFT", "tester", "复用候选", null));
+        java.util.UUID queryId = draft.id();
+        verifiedQueries.use(queryId);
+        verifiedQueries.use(queryId);
+        verifiedQueries.use(queryId);
+        java.util.List<EvolutionDtos.ProposalView> firstPending = usageProposals(queryId, "PENDING");
+        assertEquals(1, firstPending.size());
+        java.util.UUID firstId = firstPending.get(0).id();
+        assertEquals("PASSED", evolution.validate(firstId).validationStatus());
+        assertEquals("ACCEPTED", evolution.accept(firstId,
+                new EvolutionDtos.AcceptRequest(null, "热度达标")).status());
+        verifiedQueries.use(queryId);
+        assertTrue(usageProposals(queryId, "PENDING").isEmpty(), "accepted promotion blocks recurrence");
+        assertEquals("ROLLED_BACK", evolution.rollback(firstId,
+                new EvolutionDtos.DecisionRequest("晋级后回滚")).status());
+        assertEquals(4, verifiedQueries.get(queryId).useCount());
+
+        verifiedQueries.use(queryId);
+        verifiedQueries.use(queryId);
+        assertTrue(usageProposals(queryId, "PENDING").isEmpty(), "two fresh reuses are below threshold 3");
+        verifiedQueries.use(queryId);
+        java.util.List<EvolutionDtos.ProposalView> secondPending = usageProposals(queryId, "PENDING");
+        assertEquals(1, secondPending.size(), "third fresh reuse re-opens the loop");
+        java.util.UUID secondId = secondPending.get(0).id();
+        assertFalse(secondId.equals(firstId));
+        assertEquals(3, ((Number) secondPending.get(0).evidence().get("freshReuses")).intValue());
+        assertEquals(firstId.toString(), secondPending.get(0).evidence().get("priorProposalId"));
+        assertEquals("ROLLED_BACK", secondPending.get(0).evidence().get("priorResolution"));
+
+        assertEquals("REJECTED", evolution.reject(secondId,
+                new EvolutionDtos.DecisionRequest("暂不晋级")).status());
+        verifiedQueries.use(queryId);
+        verifiedQueries.use(queryId);
+        assertTrue(usageProposals(queryId, "PENDING").isEmpty(), "rejection also resets the reuse budget");
+        verifiedQueries.use(queryId);
+        java.util.List<EvolutionDtos.ProposalView> thirdPending = usageProposals(queryId, "PENDING");
+        assertEquals(1, thirdPending.size());
+        assertFalse(thirdPending.get(0).id().equals(secondId));
+        assertEquals(secondId.toString(), thirdPending.get(0).evidence().get("priorProposalId"));
+        assertEquals("REJECTED", thirdPending.get(0).evidence().get("priorResolution"));
+        assertEquals(3, usageProposals(queryId, "ROLLED_BACK").size() + usageProposals(queryId, "REJECTED").size() + 1);
+        assertEquals(10, verifiedQueries.get(queryId).useCount());
+    }
+
+    @Test
+    void feedbackSubmissionIsIdempotentForContentAndExplicitKeys() {
+        String id = "idem-" + System.nanoTime();
+        FeedbackDtos.Request request = new FeedbackDtos.Request(
+                "idem-session-" + id, "幂等反馈校验 " + id, "SELECT COUNT(*) FROM customers",
+                "SELECT COUNT(*) AS total_customers FROM customers", "纠正说明 " + id, 5, "幂等备注",
+                demo.getId(), null, null, "销售", "spoofed-reviewer", "idem-key-" + id);
+        FeedbackDtos.Result first = feedbacks.submit(request);
+        assertFalse(first.replayed());
+        assertEquals(1, first.replayCount());
+        assertNotNull(first.evolutionProposalId());
+        assertEquals("system", first.verifiedQuery().owner());
+        assertEquals("system", evolution.get(first.evolutionProposalId()).evidence().get("submittedBy"));
+
+        FeedbackDtos.Result second = feedbacks.submit(request);
+        assertTrue(second.replayed());
+        assertEquals(2, second.replayCount());
+        assertEquals(first.feedback().id(), second.feedback().id());
+        assertEquals(first.memory().id(), second.memory().id());
+        assertEquals(first.verifiedQuery().id(), second.verifiedQuery().id());
+        assertEquals(first.evolutionProposalId(), second.evolutionProposalId());
+        assertEquals(1, evolution.get(first.evolutionProposalId()).occurrences(),
+                "a transport replay must not look like a recurring signal");
+
+        FeedbackDtos.Request conflicting = new FeedbackDtos.Request(
+                "idem-session-" + id, "不同的反馈问题 " + id, "SELECT COUNT(*) FROM customers",
+                "SELECT COUNT(*) AS total FROM customers", "不同纠正", 5, "幂等备注",
+                demo.getId(), null, null, "销售", "spoofed-reviewer", "idem-key-" + id);
+        ApiException conflict = assertThrows(ApiException.class, () -> feedbacks.submit(conflicting));
+        assertEquals("FEEDBACK_IDEMPOTENCY_CONFLICT", conflict.getCode());
+
+        FeedbackDtos.Request implicit = new FeedbackDtos.Request(
+                "auto-session-" + id, "自动指纹反馈 " + id, null,
+                "SELECT COUNT(*) AS n FROM customers", "相同内容自动去重 " + id, 4, null,
+                demo.getId(), null, null, "销售", "someone", null);
+        FeedbackDtos.Result autoFirst = feedbacks.submit(implicit);
+        FeedbackDtos.Result autoReplay = feedbacks.submit(implicit);
+        assertFalse(autoFirst.replayed());
+        assertTrue(autoReplay.replayed());
+        assertEquals(autoFirst.feedback().id(), autoReplay.feedback().id());
+        assertEquals(autoFirst.verifiedQuery().id(), autoReplay.verifiedQuery().id());
+        FeedbackDtos.Result changed = feedbacks.submit(new FeedbackDtos.Request(
+                "auto-session-" + id, "自动指纹反馈 " + id, null,
+                "SELECT COUNT(*) AS n FROM customers", "相同内容自动去重 " + id, 2, null,
+                demo.getId(), null, null, "销售", "someone", null));
+        assertFalse(changed.replayed(), "a different payload is a new signal");
+        assertFalse(changed.feedback().id().equals(autoFirst.feedback().id()));
+        assertFalse(changed.verifiedQuery().id().equals(autoFirst.verifiedQuery().id()));
+        assertEquals(1, changed.replayCount());
+    }
+
+    @Test
+    void evolutionReviewQueueSupportsServerSideFiltersPaginationAndValidation() throws Exception {
+        String token = "pg" + Long.toString(System.nanoTime(), 36);
+        for (int i = 0; i < 3; i++) {
+            feedbacks.submit(correctionRequest(token + "-" + i, "分页审核 " + token + " 第" + i + "条",
+                    "SELECT COUNT(*) AS c FROM customers WHERE id IS NOT NULL",
+                    "分页信号 " + i, "候选 " + i, null));
+        }
+        EvolutionDtos.ProposalPage firstPage = evolution.page("PENDING", SelfEvolutionService.CORRECTION_CERTIFY,
+                token, 0, 2);
+        assertEquals(3, firstPage.totalElements());
+        assertEquals(2, firstPage.totalPages());
+        assertEquals(2, firstPage.items().size());
+        assertEquals(0, firstPage.page());
+        assertEquals(2, firstPage.size());
+        assertTrue(firstPage.first());
+        assertFalse(firstPage.last());
+        assertTrue(firstPage.items().stream().allMatch(p -> p.title().contains(token)));
+        EvolutionDtos.ProposalPage secondPage = evolution.page("PENDING", null, token, 1, 2);
+        assertEquals(1, secondPage.items().size());
+        assertFalse(secondPage.first());
+        assertTrue(secondPage.last());
+        assertFalse(secondPage.items().get(0).id().equals(firstPage.items().get(0).id()));
+        assertEquals(0, evolution.page("REJECTED", null, token, 0, 20).totalElements());
+        assertEquals(0, evolution.page(null, SelfEvolutionService.USAGE_PROMOTION, token, 0, 20).totalElements());
+
+        for (Runnable invalid : List.<Runnable>of(
+                () -> evolution.page(null, null, null, -1, 20),
+                () -> evolution.page(null, null, null, 0, 0),
+                () -> evolution.page(null, null, null, 0, 101),
+                () -> evolution.page(null, "UNKNOWN_KIND", null, 0, 20),
+                () -> evolution.page("UNKNOWN_STATUS", null, null, 0, 20),
+                () -> evolution.page(null, null, "x".repeat(201), 0, 20))) {
+            ApiException error = assertThrows(ApiException.class, invalid::run);
+            assertEquals("BAD_REQUEST", error.getCode());
+        }
+        mockMvc.perform(get("/api/evolution/proposals/page").header("X-API-Key", "test-token")
+                        .param("status", "PENDING").param("kind", SelfEvolutionService.CORRECTION_CERTIFY)
+                        .param("q", token).param("size", "2"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(3))
+                .andExpect(jsonPath("$.items.length()").value(2))
+                .andExpect(jsonPath("$.first").value(true))
+                .andExpect(jsonPath("$.last").value(false));
+    }
+
+    @Test
+    void concurrentSuccessfulReuseNeitherLosesCountsNorDuplicatesPendingProposals() throws Exception {
+        String id = "concurrent-" + System.nanoTime();
+        VerifiedQueryDtos.View draft = verifiedQueries.create(new VerifiedQueryDtos.Request(
+                "并发复用计数 " + id,
+                "SELECT channel, COUNT(*) AS orders FROM sales_orders GROUP BY channel",
+                demo.getId(), null, null, "usage,concurrency", "DRAFT", "tester", "并发候选", null));
+        java.util.UUID queryId = draft.id();
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        try {
+            java.util.List<java.util.concurrent.Future<?>> tasks = new java.util.ArrayList<>();
+            for (int i = 0; i < 32; i++) {
+                tasks.add(pool.submit(() -> verifiedQueries.use(queryId)));
+            }
+            for (java.util.concurrent.Future<?> task : tasks) {
+                task.get(30, java.util.concurrent.TimeUnit.SECONDS);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        assertEquals(32, verifiedQueries.get(queryId).useCount());
+        java.util.List<EvolutionDtos.ProposalView> pending = usageProposals(queryId, "PENDING");
+        assertEquals(1, pending.size());
+        assertEquals(30, pending.get(0).occurrences(), "one staging + 29 reinforcements, no lost updates");
+        assertEquals("NOT_VALIDATED", pending.get(0).validationStatus());
+        assertEquals("DRAFT", verifiedQueries.get(queryId).status());
+    }
+
+    @Test
+    void staleReviewerVersionIsRejectedBeforeAnyDecisionMutation() {
+        String id = "cas-" + System.nanoTime();
+        FeedbackDtos.Result submitted = feedbacks.submit(correctionRequest(
+                "cas-session-" + id, "Which count is authoritative? " + id,
+                "SELECT COUNT(*) AS total FROM customers", "Use the canonical count", "cas note", "cas-key-" + id));
+        java.util.UUID proposalId = submitted.evolutionProposalId();
+        assertNotNull(proposalId);
+        EvolutionDtos.ProposalView validated = evolution.validate(proposalId);
+        assertEquals("PASSED", validated.validationStatus());
+        long seenVersion = validated.lockVersion();
+
+        ApiException staleAccept = assertThrows(ApiException.class, () -> evolution.accept(proposalId,
+                new EvolutionDtos.AcceptRequest(null, "stale tab approves", seenVersion - 1)));
+        assertEquals("EVOLUTION_VERSION_CONFLICT", staleAccept.getCode());
+        EvolutionDtos.ProposalView untouched = evolution.get(proposalId);
+        assertEquals("PENDING", untouched.status());
+        assertEquals("DRAFT", verifiedQueries.get(untouched.targetId()).status(),
+                "a stale approve must not promote the target");
+        assertEquals(seenVersion, untouched.lockVersion());
+
+        EvolutionDtos.ProposalView accepted = evolution.accept(proposalId,
+                new EvolutionDtos.AcceptRequest(null, "approved from reviewed version", seenVersion));
+        assertEquals("ACCEPTED", accepted.status());
+        assertEquals("VERIFIED", verifiedQueries.get(untouched.targetId()).status());
+        assertTrue(accepted.lockVersion() > seenVersion);
+
+        ApiException staleRollback = assertThrows(ApiException.class, () -> evolution.rollback(proposalId,
+                new EvolutionDtos.DecisionRequest("old view tries to roll back", seenVersion)));
+        assertEquals("EVOLUTION_VERSION_CONFLICT", staleRollback.getCode());
+        EvolutionDtos.ProposalView stillAccepted = evolution.get(proposalId);
+        assertEquals("ACCEPTED", stillAccepted.status());
+        assertEquals("VERIFIED", verifiedQueries.get(stillAccepted.targetId()).status());
+        assertEquals(accepted.lockVersion(), stillAccepted.lockVersion());
+
+        EvolutionDtos.ProposalView rolledBack = evolution.rollback(proposalId,
+                new EvolutionDtos.DecisionRequest("rolled back from current version", accepted.lockVersion()));
+        assertEquals("ROLLED_BACK", rolledBack.status());
+        assertEquals("DRAFT", verifiedQueries.get(stillAccepted.targetId()).status());
+        ApiException staleRejectAfterRollback = assertThrows(ApiException.class, () -> evolution.reject(proposalId,
+                new EvolutionDtos.DecisionRequest("old tab", accepted.lockVersion())));
+        assertEquals("EVOLUTION_VERSION_CONFLICT", staleRejectAfterRollback.getCode());
+    }
+
+    @Test
+    void governanceMetricsReflectFeedbackOutcomesAndReviewerActions() {
+        EvolutionDtos.Metrics before = evolution.metrics();
+        assertEquals(14, before.trend().size());
+        for (int i = 1; i < before.trend().size(); i++) {
+            assertTrue(before.trend().get(i).date().compareTo(before.trend().get(i - 1).date()) > 0);
+        }
+        String id = "metrics-" + System.nanoTime();
+        FeedbackDtos.Result submitted = feedbacks.submit(correctionRequest(
+                "metrics-session-" + id, "Which regional total should be certified? " + id,
+                "SELECT channel, COUNT(*) AS total FROM sales_orders GROUP BY channel",
+                "Use the canonical channel rollup", "metrics note", "metrics-key-" + id));
+        EvolutionDtos.Metrics afterSubmit = evolution.metrics();
+        assertEquals(before.total() + 1, afterSubmit.total());
+        assertEquals(before.pending() + 1, afterSubmit.pending());
+        assertEquals(before.awaitingValidation() + 1, afterSubmit.awaitingValidation());
+        assertNotNull(afterSubmit.generatedAt());
+        assertNotNull(afterSubmit.oldestPendingAgeSeconds());
+        assertTrue(afterSubmit.oldestPendingAgeSeconds() >= 0);
+
+        EvolutionDtos.ProposalView validated = evolution.validate(submitted.evolutionProposalId());
+        assertEquals("PASSED", validated.validationStatus());
+        String reviewer = validated.decidedBy() == null ? "system" : validated.decidedBy();
+        EvolutionDtos.Metrics afterValidate = evolution.metrics();
+        assertEquals(before.freshValidated() + 1, afterValidate.freshValidated());
+        assertEquals(before.failedValidated(), afterValidate.failedValidated());
+
+        evolution.accept(submitted.evolutionProposalId(),
+                new EvolutionDtos.AcceptRequest(null, "metrics approval"));
+        EvolutionDtos.Metrics afterAccept = evolution.metrics();
+        assertEquals(before.accepted() + 1, afterAccept.accepted());
+        assertEquals(throughput(before, reviewer).approved() + 1, throughput(afterAccept, reviewer).approved());
+        assertNotNull(afterAccept.avgTimeToDecisionSeconds());
+        int decidedNow = afterAccept.accepted() + afterAccept.partiallyAccepted() + afterAccept.rejected();
+        assertEquals((afterAccept.accepted() + afterAccept.partiallyAccepted()) / (double) decidedNow,
+                afterAccept.acceptanceRate(), 0.00011);
+        EvolutionDtos.DayBucket last = afterAccept.trend().get(afterAccept.trend().size() - 1);
+        EvolutionDtos.DayBucket previousLast = before.trend().get(before.trend().size() - 1);
+        assertEquals(previousLast.created() + 1, last.created());
+        assertEquals(previousLast.approved() + 1, last.approved());
+
+        evolution.rollback(submitted.evolutionProposalId(),
+                new EvolutionDtos.DecisionRequest("metrics rollback"));
+        EvolutionDtos.Metrics afterRollback = evolution.metrics();
+        assertEquals(before.rolledBack() + 1, afterRollback.rolledBack());
+        assertEquals(before.accepted(), afterRollback.accepted());
+        assertEquals(throughput(afterAccept, reviewer).rolledBack() + 1,
+                throughput(afterRollback, reviewer).rolledBack());
+        assertNotNull(afterRollback.avgTimeToRollbackSeconds());
+        assertTrue(afterRollback.rollbackRate() > 0.0);
+        EvolutionDtos.DayBucket rollbackDay = afterRollback.trend().get(afterRollback.trend().size() - 1);
+        assertEquals(previousLast.rolledBack() + 1, rollbackDay.rolledBack());
+        assertTrue(afterRollback.byActor().stream().anyMatch(a -> a.actor().equals(reviewer)
+                && a.approved() >= 1 && a.rolledBack() >= 1));
+    }
+
+    @Test
+    void validationAttemptsFormAnAppendOnlyAuditTrailAcrossPreflights() {
+        String id = "val-ledger-" + System.nanoTime();
+        FeedbackDtos.Result submitted = feedbacks.submit(correctionRequest(
+                "val-ledger-session-" + id, "Which customer count belongs in the ledger test? " + id,
+                "SELECT COUNT(*) AS total FROM customers", "Use the canonical count", "ledger note",
+                "val-ledger-key-" + id));
+        java.util.UUID proposalId = submitted.evolutionProposalId();
+        assertNotNull(proposalId);
+        EvolutionDtos.ProposalView first = evolution.validate(proposalId);
+        assertEquals("PASSED", first.validationStatus());
+        assertEquals(1, first.validationAttempts().size());
+        EvolutionDtos.ValidationAttemptView passed = first.validationAttempts().get(0);
+        assertEquals(1, passed.attemptNumber());
+        assertEquals("PASSED", passed.outcome());
+        assertEquals(proposalId, passed.proposalId());
+        assertFalse(passed.actor().isBlank());
+        assertTrue(passed.message().contains("只读预检通过"));
+        assertEquals("SELECT COUNT(*) AS total FROM customers", passed.sqlText());
+        assertEquals(64, passed.sqlHash().length());
+        assertEquals(64, passed.targetHash().length());
+        assertTrue(passed.rowCount() != null && passed.rowCount() >= 0);
+        assertTrue(passed.elapsedMs() != null && passed.elapsedMs() >= 0);
+        assertTrue(passed.changedFields().isEmpty());
+        assertEquals(first.validatedAt(), passed.createdAt());
+
+        VerifiedQueryDtos.View original = verifiedQueries.get(first.targetId());
+        String brokenSql = "SELECT * FROM table_missing_for_validation_ledger";
+        verifiedQueries.update(original.id(), new VerifiedQueryDtos.Request(
+                original.question(), brokenSql, original.datasourceId(), original.metricId(),
+                original.entityId(), original.tags(), original.status(), original.owner(),
+                "changed after first preflight", original.expectedColumns()));
+        EvolutionDtos.ProposalView failed = evolution.validate(proposalId);
+        assertEquals("FAILED", failed.validationStatus());
+        assertEquals(2, failed.validationAttempts().size());
+        assertEquals("PASSED", failed.validationAttempts().get(0).outcome(),
+                "the earlier green run must remain visible after a failed rerun");
+        EvolutionDtos.ValidationAttemptView failure = failed.validationAttempts().get(1);
+        assertEquals(2, failure.attemptNumber());
+        assertEquals("FAILED", failure.outcome());
+        assertEquals(brokenSql, failure.sqlText());
+        assertTrue(failure.message().contains("只读预检失败"));
+        assertEquals(List.of("notes"), failure.changedFields());
+        assertNotEquals(passed.targetHash(), failure.targetHash());
+        assertNotEquals(passed.sqlHash(), failure.sqlHash());
+
+        verifiedQueries.update(original.id(), new VerifiedQueryDtos.Request(
+                original.question(), "SELECT COUNT(*) AS total FROM customers", original.datasourceId(),
+                original.metricId(), original.entityId(), original.tags(), original.status(),
+                original.owner(), original.notes(), original.expectedColumns()));
+        EvolutionDtos.ProposalView recovered = evolution.validate(proposalId);
+        assertEquals("PASSED", recovered.validationStatus());
+        assertEquals(List.of(1, 2, 3), recovered.validationAttempts().stream()
+                .map(EvolutionDtos.ValidationAttemptView::attemptNumber).toList());
+        assertEquals(List.of("PASSED", "FAILED", "PASSED"), recovered.validationAttempts().stream()
+                .map(EvolutionDtos.ValidationAttemptView::outcome).toList());
+        EvolutionDtos.ValidationAttemptView latest = recovered.validationAttempts().get(2);
+        assertEquals(passed.sqlHash(), latest.sqlHash());
+        assertEquals(passed.targetHash(), latest.targetHash());
+        assertTrue(latest.changedFields().isEmpty());
+
+        EvolutionDtos.ProposalPage page = evolution.page(null, null, null, 0, 100);
+        EvolutionDtos.ProposalView listed = page.items().stream()
+                .filter(p -> p.id().equals(proposalId)).findFirst().orElseThrow();
+        assertEquals(3, listed.validationAttempts().size(),
+                "page reads batch-load validation evidence for every proposal");
+
+        EvolutionDtos.ProposalView accepted = evolution.accept(proposalId,
+                new EvolutionDtos.AcceptRequest(null, "ledger approval", recovered.lockVersion()));
+        assertEquals(3, accepted.validationAttempts().size(), "a human decision must not alter preflight history");
+        EvolutionDtos.ProposalView rolledBack = evolution.rollback(proposalId,
+                new EvolutionDtos.DecisionRequest("ledger rollback", accepted.lockVersion()));
+        assertEquals(3, rolledBack.validationAttempts().size(), "rollback must not alter preflight history");
+        assertThrows(ApiException.class, () -> evolution.validate(proposalId));
+        assertEquals(3, evolution.get(proposalId).validationAttempts().size(),
+                "a rejected preflight request on a decided proposal appends no attempt");
+    }
+
+    private EvolutionDtos.ActorThroughput throughput(EvolutionDtos.Metrics metrics, String actor) {
+        return metrics.byActor().stream().filter(item -> item.actor().equals(actor)).findFirst()
+                .orElseGet(() -> new EvolutionDtos.ActorThroughput(actor, 0, 0, 0));
+    }
+
+    private FeedbackDtos.Request correctionRequest(String session, String question, String correctedSql,
+                                                   String correction, String notes, String submissionKey) {
+        return new FeedbackDtos.Request(session, question, null, correctedSql, correction, 5, notes,
+                demo.getId(), null, null, "销售", "request-supplied-reviewer", submissionKey);
+    }
+
+    private VerifiedQueryDtos.View updateQueryNotes(java.util.UUID id, String notes) {
+        VerifiedQueryDtos.View current = verifiedQueries.get(id);
+        return verifiedQueries.update(id, new VerifiedQueryDtos.Request(
+                current.question(), current.sqlText(), current.datasourceId(), current.metricId(),
+                current.entityId(), current.tags(), current.status(), current.owner(), notes,
+                current.expectedColumns()));
+    }
+
+    private List<EvolutionDtos.ProposalView> usageProposals(java.util.UUID targetId, String status) {
+        return evolution.list(status).stream()
+                .filter(p -> p.kind().equals(SelfEvolutionService.USAGE_PROMOTION) && p.targetId().equals(targetId))
+                .toList();
     }
 }

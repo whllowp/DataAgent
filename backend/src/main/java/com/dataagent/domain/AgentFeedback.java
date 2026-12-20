@@ -45,6 +45,18 @@ public class AgentFeedback extends BaseEntity {
     @Column(name = "verified_query_id")
     private UUID verifiedQueryId;
 
+    @Column(name = "submission_key", length = 64, unique = true)
+    private String submissionKey;
+
+    @Column(name = "replay_count", nullable = false)
+    private int replayCount = 1;
+
+    @Column(name = "evolution_proposal_id")
+    private UUID evolutionProposalId;
+
+    @Column(length = 120)
+    private String domain;
+
     public String getSessionId() {
         return sessionId;
     }
@@ -139,5 +151,37 @@ public class AgentFeedback extends BaseEntity {
 
     public void setVerifiedQueryId(UUID verifiedQueryId) {
         this.verifiedQueryId = verifiedQueryId;
+    }
+
+    public String getSubmissionKey() {
+        return submissionKey;
+    }
+
+    public void setSubmissionKey(String submissionKey) {
+        this.submissionKey = submissionKey;
+    }
+
+    public int getReplayCount() {
+        return replayCount;
+    }
+
+    public void setReplayCount(int replayCount) {
+        this.replayCount = replayCount;
+    }
+
+    public UUID getEvolutionProposalId() {
+        return evolutionProposalId;
+    }
+
+    public void setEvolutionProposalId(UUID evolutionProposalId) {
+        this.evolutionProposalId = evolutionProposalId;
+    }
+
+    public String getDomain() {
+        return domain;
+    }
+
+    public void setDomain(String domain) {
+        this.domain = domain;
     }
 }
